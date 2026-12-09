@@ -97,6 +97,12 @@ npm run build                                  # 产物写到 ../stashtool/webui
 
 环境变量优先级高于配置文件，键名与 `stashtool/settings.py` 的 `Field.key` 一致。
 
+⚠️ **被环境变量覆盖的字段不能在管理界面里改**：`GET /admin/api/settings` 的
+`locked_by_env` 会列出这些键，`PATCH /admin/api/settings` 会返回 409 并说明原因，
+而不是显示「已保存」却让修改静默失效。要改它们，请修改 compose / `.env`，或移除
+对应环境变量后统一交给 `config/config.json` 管理。从备份恢复时这类键会被跳过，
+并在响应的 `skipped_env_locked` 中列出。
+
 ## 验收脚本
 
 ```bash
@@ -105,6 +111,7 @@ PYTHONPATH=. python3 scripts/verify_smoke.py --base http://127.0.0.1:18098 \
     --admin-base http://127.0.0.1:18097 --token "$ACCESS_TOKEN"
 PYTHONPATH=. python3 scripts/verify_public_mode.py       # 公共模式展示保护
 PYTHONPATH=. python3 scripts/verify_public_ban.py        # 公共模式屏蔽标签
+PYTHONPATH=. python3 scripts/verify_env_locked.py        # 环境变量锁定提示
 PYTHONPATH=. python3 scripts/verify_bridges.py           # 数据桥存储/掩码/备份
 PYTHONPATH=. python3 scripts/verify_custom_libraries.py  # 自定义媒体库写入校验
 PYTHONPATH=. python3 scripts/verify_client_profiles.py   # 客户端档案写入校验

@@ -276,6 +276,17 @@ class Settings:
         os.replace(tmp, self.path)
 
     # -- access
+    def env_locked_keys(self, keys=None) -> List[str]:
+        """列出被非空环境变量覆盖、因而写入 config.json 也不会生效的键。
+
+        读取优先级是 环境变量 > config.json > 默认值。管理界面若静默接受这些键，
+        会显示「已保存」但运行时值不变，用户很难自查（见 verify_env_locked.py）。
+        """
+        candidates = list(keys) if keys is not None else [f.key for f in FIELDS]
+        return sorted(key for key in candidates
+                      if key in FIELDS_BY_KEY
+                      and os.environ.get(key) not in (None, ""))
+
     def get(self, key: str) -> Any:
         env = os.environ.get(key)
         if env is not None and env != "":

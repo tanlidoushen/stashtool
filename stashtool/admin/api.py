@@ -74,7 +74,10 @@ def build_admin_router() -> APIRouter:
     async def get_settings(request: Request):
         settings = _guard(request)
         reveal = request.query_params.get("reveal") in {"1", "true"}
-        return settings.as_dict(include_secrets=reveal)
+        data = settings.as_dict(include_secrets=reveal)
+        # 被环境变量覆盖的键：前端可据此把字段标成只读，避免「改了不生效」
+        data["locked_by_env"] = settings.env_locked_keys()
+        return data
 
     @router.patch("/settings")
     async def patch_settings(request: Request):
@@ -85,6 +88,15 @@ def build_admin_router() -> APIRouter:
             raise HTTPException(status_code=400, detail="expect json object")
         if not isinstance(patch, dict):
             raise HTTPException(status_code=400, detail="expect json object")
+        locked = settings.env_locked_keys(patch.keys())
+        if locked:
+            # 不写盘：避免留下「已保存但永远读不到」的配置值
+            raise HTTPException(
+                status_code=409,
+                detail=("以下配置由环境变量提供，优先级高于 config.json，"
+                        "在管理界面修改不会生效：%s。请在 compose / .env 中修改，"
+                        "或移除对应环境变量后再用管理界面配置。" % "、".join(locked)),
+            )
         try:
             touched = settings.update(patch)
         except ValueError as exc:
@@ -307,6 +319,11 @@ def build_admin_router() -> APIRouter:
                       {k: v for k, v in body.items() if k != "bridges"})
         if not isinstance(patch_data, dict):
             raise HTTPException(status_code=400, detail="expect json object")
+        locked = settings.env_locked_keys(patch_data.keys())
+        if locked:
+            # 恢复文件里若带了被环境变量覆盖的键，跳过而不是静默写入无效值
+            patch_data = {k: v for k, v in patch_data.items() if k not in locked}
+            log.info("admin config restore skipped env-locked keys: %s", locked)
         try:
             touched = settings.update(patch_data)
         except ValueError as exc:
@@ -318,6 +335,7 @@ def build_admin_router() -> APIRouter:
                  len(touched), len(saved_bridges) if saved_bridges is not None else "unchanged",
                  restart)
         result = {"ok": True, "restored": len(touched), "restart_required": restart,
+                  "skipped_env_locked": locked,
                   "settings": settings.as_dict(include_secrets=False)}
         if saved_bridges is not None:
             result["bridges_restored"] = len(saved_bridges)

@@ -37,6 +37,7 @@ jobs:
           PYTHONPATH=. python scripts/verify_client_profiles.py
           PYTHONPATH=. python scripts/verify_public_mode.py
           PYTHONPATH=. python scripts/verify_public_ban.py
+          PYTHONPATH=. python scripts/verify_env_locked.py
 
       - name: 前端构建（产物需与仓库里的 webui/ 一致）
         run: |
