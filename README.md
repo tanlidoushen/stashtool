@@ -8,19 +8,21 @@
 
 - 协议面：只实现 Emby（`/emby/**` 与裸路径等价），不带 Jellyfin 那套身份和端点。
 - 管理面：`/admin` SPA + `/admin/api/**`；新功能必须同时落配置 schema 与界面。
-- 播放链路：视频流由本服务代理（跟 Stash 的 302 去拉真实字节再转发），支持 Range 拖动。
+- 播放链路：`STREAM_MODE` 四档（Stash 302 直通 / Alist 直链 / CloudDrive2 直链 / 服务器转发），
+  算不出直链或协议不一致时逐级回落，支持 Range 拖动。
 
 ## 功能概览
 
 | 分类 | 内容 |
 |---|---|
-| 媒体库 | 场景 / 演员 / 工作室 / 合集 / 流派 / 标签 / 自定义标签库；库顺序、磁贴封面生成（APNG）、逐库小字 |
+| 媒体库 | 场景 / 演员 / 工作室 / 合集 / 流派 / 标签；自定义库按 **Stash 已保存筛选器** 同口径配置（标签/演员/工作室/合集/评分/日期/时长/分辨率/缺失标记/路径 + AND-OR-NOT 嵌套），可一键导入 Stash 里已有的筛选器；库顺序、磁贴封面生成（APNG）、逐库小字 |
 | 浏览 | 文件夹视图（按磁盘目录）、类型与标签筛选、年份、收藏、已看/未看、多字段排序、相关推荐 |
 | 播放 | PlaybackInfo / DirectStream、HLS、进度条拖动预览（Trickplay + BIF）、章节与标记、多文件场景、动态背景（WebP） |
-| 客户端适配 | 按 UA 下发客户端档案（演员条目类型、播放列表形态）、竖版/横版海报策略、未知路径兜底 |
+| 客户端适配 | 按 UA 下发客户端档案（演员条目类型、播放列表形态，卡片表单编辑）、竖版/横版海报策略、未知路径兜底 |
 | 网页端 | 本地托管 Emby 网页客户端（**需自己抽取**，见下）、品牌化主题、登录后注入脚本 |
 | 注入脚本 | 自带 4 条：卡片悬停/轻触预览、播放手势、预览时间轴、公共模式模糊遮罩（第三方插件的脚本不随仓库分发） |
 | 公共模式 | 一键对外演示：按标签屏蔽影片、隐藏指定媒体库、隐藏无封面条目、封面模糊、测试片替换、统计遮蔽 |
+| 直链加速 | 把 Stash 路径映射成 Alist / CloudDrive2 直链让客户端直连，含试算与缓存管理 |
 | 运维 | 概览与诊断、日志、配置备份/恢复、图片缓存管理、数据桥（AVDB 等外部接口） |
 
 ## 快速开始（Docker）
@@ -97,6 +99,10 @@ npm run build                                  # 产物写到 ../stashtool/webui
 
 环境变量优先级高于配置文件，键名与 `stashtool/settings.py` 的 `Field.key` 一致。
 
+**由环境变量提供的字段不能在管理界面里改**：`GET /admin/api/settings` 的 `locked_by_env`
+列出这些键，`PATCH` 会返回 409 说明原因（而不是显示「已保存」却静默失效），从备份恢复时
+这类键会被跳过并回在 `skipped_env_locked`。要改它们请改 compose / `.env`，或移除对应环境变量。
+
 ## 验收脚本
 
 ```bash
@@ -106,8 +112,10 @@ PYTHONPATH=. python3 scripts/verify_smoke.py --base http://127.0.0.1:18098 \
 PYTHONPATH=. python3 scripts/verify_public_mode.py       # 公共模式展示保护
 PYTHONPATH=. python3 scripts/verify_public_ban.py        # 公共模式屏蔽标签
 PYTHONPATH=. python3 scripts/verify_bridges.py           # 数据桥存储/掩码/备份
-PYTHONPATH=. python3 scripts/verify_custom_libraries.py  # 自定义媒体库写入校验
+PYTHONPATH=. python3 scripts/verify_custom_libraries.py  # 自定义媒体库：筛选条件翻译/迁移/导入
 PYTHONPATH=. python3 scripts/verify_client_profiles.py   # 客户端档案写入校验
+PYTHONPATH=. python3 scripts/verify_stream_link.py       # 直链加速纯逻辑
+PYTHONPATH=. python3 scripts/verify_env_locked.py        # 环境变量锁定提示
 ```
 
 `verify_smoke.py` 逐条断言**响应形状**（不看状态码）：身份、媒体库磁贴、条目、
@@ -117,9 +125,12 @@ PYTHONPATH=. python3 scripts/verify_client_profiles.py   # 客户端档案写入
 
 ```
 stashtool/            后端 Python 包（FastAPI）
-  settings.py         配置数据契约（分组/字段/默认值/校验）
+  settings.py         配置数据契约（分组/字段/默认值/校验）+ 环境变量覆盖
+  library_filters.py  自定义库筛选条件：Stash object_filter ↔ GraphQL 翻译/校验/旧配置迁移
+  library_paths.py    按文件路径圈库：前缀锚定正则 + GraphQL 变量类型表
   stash/              Stash GraphQL 客户端与查询
   emby/               Emby 协议层（中间件 / 身份 / 认证 / endpoints / DTO 映射）
+    stream_link.py    直链加速（Stash 路径 → Alist / CloudDrive2 直链）
   webui/              管理前端构建产物（构建生成，勿手改）
   webclient/          Emby 网页客户端（本地抽取，不入库）
 admin-ui/             管理前端源码（Vue 3 + Vite）

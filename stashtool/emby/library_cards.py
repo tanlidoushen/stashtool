@@ -21,6 +21,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .util.images import compose_library_card, generate_text_icon
+from .. import library_filters, library_paths
 
 log = logging.getLogger("stashtool.emby.cards")
 
@@ -53,7 +54,7 @@ _CARD_TTL = 24 * 60 * 60
 
 
 def _config_covers_dir(settings) -> str:
-    """上游 sjp离线生成器产出的目录（容器里是只读挂载）。"""
+    """上游 sjp（sjp）离线生成器产出的目录（容器里是只读挂载）。"""
     return os.path.join(str(settings.config_dir), "covers")
 
 
@@ -184,6 +185,37 @@ async def _tag_id(stash, name: str) -> Optional[str]:
     return None
 
 
+_LIB_ENTITY_QUERY = {
+    "tag": ("findTags", "tags", "tag_filter"),
+    "performer": ("findPerformers", "performers", "performer_filter"),
+    "studio": ("findStudios", "studios", "studio_filter"),
+    "movie": ("findMovies", "movies", "movie_filter"),
+    "gallery": ("findGalleries", "galleries", "gallery_filter"),
+}
+
+
+async def _resolve_library_entity(stash, kind: str, name: str) -> Optional[str]:
+    """自定义库筛选条件里的「名字 → id」（旧配置只存标签名时用）。"""
+    spec = _LIB_ENTITY_QUERY.get(kind)
+    label = str(name or "").strip()
+    if not spec or not label:
+        return None
+    finder, plural, arg = spec
+    data = await stash.query(
+        f"query($n: String!) {{ {finder}({arg}: {{name: {{value: $n, modifier: EQUALS}}}})"
+        f" {{ {plural} {{ id name }} }} }}", {"n": label})
+    rows = ((data or {}).get(finder) or {}).get(plural) or []
+    match = next((r for r in rows
+                  if str(r.get("name") or "").strip().casefold() == label.casefold()), None)
+    return str(match["id"]) if match and match.get("id") is not None else None
+
+
+def _filter_resolver(stash):
+    async def resolve(kind: str, name: str) -> Optional[str]:
+        return await _resolve_library_entity(stash, kind, name)
+    return resolve
+
+
 async def _scope_for(stash, settings, item_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """库 id → (随机场景的 scene_filter, 卡片标签)。"""
     if item_id.startswith("tag-"):
@@ -197,18 +229,18 @@ async def _scope_for(stash, settings, item_id: str) -> Tuple[Optional[Dict[str, 
                     if isinstance(l, dict) and l.get("id") == item_id), None)
         if not lib:
             return None, item_id
-        ids = [await _tag_id(stash, t) for t in lib.get("tags") or []]
-        ids = [i for i in ids if i]
-        modifier = "INCLUDES_ALL" if str(lib.get("logic", "any")).lower() == "all" else "INCLUDES"
         label = lib.get("name") or item_id
-        if not ids:
+        if library_filters.is_container(lib):
+            # 演员/工作室/合集型库：封面素材按整库随机（与内置同名库同口径）
             return None, label
-        return {"tags": {"value": ids, "modifier": modifier}}, label
+        scope = await library_filters.to_graphql(
+            library_filters.filter_of(lib), "scenes", _filter_resolver(stash))
+        return (scope or None), label
     return None, MENU_LABELS_ZH.get(item_id, item_id)
 
 
 async def _pick_scene_ids(stash, scope: Optional[Dict[str, Any]], count: int) -> List[str]:
-    """随机取 N 个场景 id（素材来源与上游 sjp 生成器一致：全库/标签范围内随机）。"""
+    """随机取 N 个场景 id（素材来源与 上游 sjp 生成器一致：全库/标签范围内随机）。"""
     variables: Dict[str, Any] = {"filter": {"page": 1, "per_page": count, "sort": "random"}}
     if scope:
         variables["scene_filter"] = scope

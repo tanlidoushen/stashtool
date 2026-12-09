@@ -202,24 +202,29 @@ def main() -> None:
     emby_port = _port(settings, "PORT", 8096)
     admin_port = _port(settings, "ADMIN_PORT", 8097)
 
+    servers: list[tuple[str, FastAPI, int]] = []
     if not admin_port or admin_port == emby_port:
         log.info("单端口模式：Emby + 管理界面都在 %s", emby_port)
-        uvicorn.run(create_app("all", settings, stash), host="0.0.0.0", port=emby_port,
-                    log_level="info")
+        servers.append(("all", create_app("all", settings, stash), emby_port))
+    else:
+        log.info("双端口模式：Emby %s / 管理界面 %s", emby_port, admin_port)
+        servers.append(("emby", create_app("emby", settings, stash), emby_port))
+        servers.append(("admin", create_app("admin", settings, stash), admin_port))
+
+    if len(servers) == 1:
+        uvicorn.run(servers[0][1], host="0.0.0.0", port=servers[0][2], log_level="info")
         return
 
-    log.info("双端口模式：Emby %s / 管理界面 %s", emby_port, admin_port)
-    emby_app = create_app("emby", settings, stash)
-    admin_app = create_app("admin", settings, stash)
+    async def serve_one(name: str, app, port: int) -> None:
+        try:
+            await uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port,
+                                                log_level="info")).serve()
+        except (SystemExit, OSError) as exc:
+            # 端口起不来只影响这一面，不能把另一面一起带走
+            log.error("端口 %s（%s）启动失败：%s", port, name, exc)
 
     async def serve() -> None:
-        servers = [
-            uvicorn.Server(uvicorn.Config(emby_app, host="0.0.0.0", port=emby_port,
-                                          log_level="info")),
-            uvicorn.Server(uvicorn.Config(admin_app, host="0.0.0.0", port=admin_port,
-                                          log_level="info")),
-        ]
-        await asyncio.gather(*(s.serve() for s in servers))
+        await asyncio.gather(*(serve_one(name, app, port) for name, app, port in servers))
 
     try:
         asyncio.run(serve())

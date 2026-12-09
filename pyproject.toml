@@ -1,6 +1,6 @@
 [project]
 name = "stashtool"
-version = "1.0.0"
+version = "1.1.0"
 description = "Stash → Emby protocol gateway with a self-hosted admin UI"
 readme = "README.md"
 license = { text = "AGPL-3.0-or-later" }

@@ -5,7 +5,7 @@ Emby 的「文件夹」是**按磁盘目录浏览**（8096 官方实例实测）
 `Recursive=true`，拿到的是一层目录（`Type=Folder`，带 `PrimaryImageItemId`），
 点进去再用 `ParentId=<目录id>` 继续。
 
-Stash 没有目录概念，上游 sjp 对这套请求恒回 0 条 —— 文件夹 tab 永远是空的。
+Stash 没有目录概念，上游 sjp（旧 sjp）对这套请求恒回 0 条 —— 文件夹 tab 永远是空的。
 这里按 `scene.files[].path` 建树：
 
 - 目录 id = `folder-<base64url(库id \\x00 绝对路径)>`，自解释、重启后不用查表；
@@ -27,6 +27,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 FOLDER_PREFIX = "folder-"
 CACHE_TTL_SECONDS = 600.0
+# 路径联想（admin API）会按用户输入的前缀各建一个键，键数量随打字增长；
+# 每次写入前清掉过期项并给总条数封顶，避免长跑后把整棵目录树缓存几十份。
+CACHE_LIMIT = 64
 
 # key -> (expires_at, [(scene_id, path), ...])
 _CACHE: Dict[str, Tuple[float, List[Tuple[str, str]]]] = {}
@@ -103,8 +106,22 @@ async def scan(stash, key: str, *, scope: Optional[Dict[str, Any]] = None,
                 if p:
                     rows.append((str(scene.get("id")), p))
         rows.sort(key=lambda r: r[1].lower())
+        _prune()
         _CACHE[key] = (time.monotonic() + CACHE_TTL_SECONDS, rows)
         return rows
+
+
+def _prune() -> None:
+    """丢掉过期缓存项；仍超限时按到期时间从早到晚砍到 `CACHE_LIMIT`。"""
+    now = time.monotonic()
+    for stale in [k for k, (expires, _rows) in list(_CACHE.items()) if expires <= now]:
+        _CACHE.pop(stale, None)
+        _LOCKS.pop(stale, None)
+    overflow = len(_CACHE) - CACHE_LIMIT
+    if overflow > 0:
+        for key, _value in sorted(_CACHE.items(), key=lambda kv: kv[1][0])[:overflow]:
+            _CACHE.pop(key, None)
+            _LOCKS.pop(key, None)
 
 
 def invalidate() -> None:

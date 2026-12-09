@@ -10,6 +10,7 @@ export const SECTION_OF = {
   clients: 'emby',
   images: 'emby',
   playback: 'emby',
+  stream: 'page',
   search: 'emby',
   appearance: 'emby',
   security: 'app',
@@ -23,6 +24,7 @@ export const GROUP_ICONS = {
   clients: 'users',
   images: 'image',
   playback: 'play',
+  stream: 'zap',
   search: 'search',
   appearance: 'eye',
   security: 'shield',
@@ -36,6 +38,7 @@ export const GROUP_DESCRIPTIONS = {
   clients: '配置不同客户端的设备档案、条目类型、竖版海报与兼容策略。',
   images: '设置拖动缩略图、图片缓存与预览生成方式。',
   playback: '设置播放源、媒体信息、预览时间轴与拖动缩略图。',
+  stream: '视频流的取流方式：Stash 302 透传 / Alist 直链 / CloudDrive2 直链 / 服务器转发。',
   search: '调整搜索、标签、年份、收藏与默认排序。',
   appearance: '设置网页端品牌、主题与首页展示内容。',
   security: '管理客户端账号、管理 Token 与访问保护。',
@@ -57,6 +60,13 @@ export const PAGE_MANAGED_KEYS = new Set([
   'COVER_SUBTITLES',
   'CARD_PREVIEW_MODE',
   'CARD_PREVIEW_PUBLIC_WEBP',
+  // 「直链加速」整页管理（STREAM_MODE 也在这页切换，设置页不重复渲染）
+  'STREAM_MODE',
+  'ALIST_URL',
+  'ALIST_TOKEN',
+  'CD2_URL',
+  'STREAM_PATH_MAP',
+  'STREAM_LINK_TTL',
 ])
 
 export const WIDE_TYPES = new Set(['json', 'order'])

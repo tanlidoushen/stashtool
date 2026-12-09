@@ -17,6 +17,16 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from .library_filters import (
+    MODES as LIBRARY_MODES,
+    find_of as library_find_of,
+    legacy_filter as library_legacy_filter,
+    mode_of as library_mode_of,
+    normalise as normalise_library_filter,
+    SORT_FIELDS as LIBRARY_SORT_FIELDS,
+)
+from .library_paths import normalise as normalise_library_paths  # noqa: F401  (library_paths 的写入口径，别处按需从这里取)
+
 # ---------------------------------------------------------------- schema
 
 DEFAULT_PUBLIC_TEST_VIDEO_URL = "https://media.w3.org/2010/05/sintel/trailer.mp4"
@@ -29,6 +39,7 @@ GROUPS: List[Dict[str, str]] = [
     {"id": "clients", "name": "客户端"},
     {"id": "images", "name": "图片与预览"},
     {"id": "playback", "name": "播放"},
+    {"id": "stream", "name": "直链加速"},
     {"id": "search", "name": "搜索与筛选"},
     {"id": "appearance", "name": "网页端外观"},
     {"id": "security", "name": "用户与访问"},
@@ -86,7 +97,8 @@ FIELDS: List[Field] = [
           ["stash-scenes", "stash-performers", "stash-studios", "stash-groups"],
           "拖拽调整客户端导航里的媒体库顺序；保存后立即生效", restart=False),
     Field("CUSTOM_LIBRARIES", "自定义媒体库", "libraries", "json", [],
-          "按名称、标签与匹配方式创建；保存后自动加入媒体库顺序，删除时同步移除",
+          "每条 = 库名 + 库类型（场景/演员/工作室/合集）+ 筛选条件（与 Stash「已保存筛选器」"
+          "同口径，可一键从 Stash 导入）。保存后自动加入媒体库顺序，删除时同步移除",
           restart=False),
     Field("GENRE_MODE", "流派来源", "libraries", "select", "all_tags",
           "all_tags=所有标签；parent_tag=指定父标签的子标签；top_n=最常见 N 个",
@@ -149,6 +161,27 @@ FIELDS: List[Field] = [
     Field("TRAILER_PREVIEW", "预览片当预告片", "playback", "bool", True,
           "把场景预览片同时暴露成 Emby「预告片」（LocalTrailers）", restart=False),
 
+    # ---- 直链加速（原 stash2Alist 并入；整页由「Emby 网关 → 直链加速」管理）
+    Field("STREAM_MODE", "视频流模式", "stream", "select", "redirect",
+          "redirect=Stash 自己的 302 原样透传（默认）；alist=按路径映射向 Alist 取直链；"
+          "cd2=按 CloudDrive2 规则拼直链；proxy=服务器跟 302 取字节再转发（客户端连不到网盘时用）",
+          choices=[{"value": "redirect", "label": "Stash 302 透传"},
+                   {"value": "alist", "label": "Alist 直链"},
+                   {"value": "cd2", "label": "CloudDrive2 直链"},
+                   {"value": "proxy", "label": "服务器转发"}], restart=False),
+    Field("ALIST_URL", "Alist 地址", "stream", "url", "",
+          "如 http://alist.local:5244；只用于 alist 模式", restart=False),
+    Field("ALIST_TOKEN", "Alist 令牌", "stream", "password", "",
+          "路径需要认证时填；留空=匿名请求 /d/", restart=False),
+    Field("CD2_URL", "CloudDrive2 地址", "stream", "url", "",
+          "**必须是客户端能访问到的地址**（通常就是 CD2 自己的公网域名），"
+          "直链的协议与主机都取自它；只用于 cd2 模式", restart=False),
+    Field("STREAM_PATH_MAP", "直链路径映射", "stream", "json", [],
+          "最长前缀匹配：{local: Stash 里的路径前缀, alist: Alist 路径前缀, cd2: CD2 路径前缀}",
+          restart=False),
+    Field("STREAM_LINK_TTL", "直链缓存时长(秒)", "stream", "int", 3600,
+          "Alist 直链缓存；带 ?t= 过期时间的签名链接按它自动缩短；0=不缓存", restart=False),
+
     # ---- search
     Field("SEARCH_INCLUDE_SCENES", "搜索含场景", "search", "bool", True),
     Field("SEARCH_INCLUDE_PERFORMERS", "搜索含演员", "search", "bool", True),
@@ -157,7 +190,7 @@ FIELDS: List[Field] = [
     Field("FILTER_TAGS_MAX", "筛选标签上限", "search", "int", 50),
     Field("GENRE_FILTER_LOGIC", "多标签逻辑", "search", "select", "AND",
           choices=[{"value": "AND", "label": "AND"}, {"value": "OR", "label": "OR"}]),
-    # 数据桥（AVDB / 自定义）统一在「Emby 网关 → 数据桥」管理，
+    # 数据桥（AVDB / JavDB / 自定义）统一在「Emby 网关 → 数据桥」管理，
     # 存 config/bridges.json，保存即生效，不要求添加环境变量。
     # 旧 config.json 键或同名环境变量仅在数据桥文件不存在时自动导入一次。
 
@@ -261,6 +294,7 @@ class Settings:
                 data = {}
         self._data = data
         _migrate_tag_groups(self._data)
+        _migrate_custom_libraries(self._data)
         if not self.get("SERVER_ID"):
             self._data["SERVER_ID"] = _uuid()
         if not self.get("ACCESS_TOKEN"):
@@ -276,6 +310,17 @@ class Settings:
         os.replace(tmp, self.path)
 
     # -- access
+    def env_locked_keys(self, keys=None) -> List[str]:
+        """列出被非空环境变量覆盖、因而写入 config.json 也不会生效的键。
+
+        读取优先级是 环境变量 > config.json > 默认值。管理界面若静默接受这些键，
+        会显示「已保存」但运行时值不变，用户很难自查（见 verify_env_locked.py）。
+        """
+        candidates = list(keys) if keys is not None else [f.key for f in FIELDS]
+        return sorted(key for key in candidates
+                      if key in FIELDS_BY_KEY
+                      and os.environ.get(key) not in (None, ""))
+
     def get(self, key: str) -> Any:
         env = os.environ.get(key)
         if env is not None and env != "":
@@ -314,6 +359,8 @@ class Settings:
                     value = _validate_cover_subtitles(value)
                 if key == "PUBLIC_BAN_TAGS":
                     value = _validate_tag_names(value)
+                if key == "STREAM_PATH_MAP":
+                    value = _validate_stream_path_map(value)
                 self._data[key] = value
                 touched[key] = fld.restart
             except ValueError as exc:
@@ -432,8 +479,57 @@ def _validate_tag_names(raw: Any) -> List[str]:
     return cleaned
 
 
+def _validate_stream_path_map(raw: Any) -> List[Dict[str, str]]:
+    """直链路径映射的唯一写入口径：只留 local/alist/cd2 三个键，local 必填。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "[]")
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"不是合法 JSON：{exc}") from exc
+    if not isinstance(raw, list):
+        raise ValueError("expect list")
+    cleaned: List[Dict[str, str]] = []
+    seen: set[str] = set()
+    for index, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {index} 项必须是对象")
+        local = str(item.get("local") or "").strip().rstrip("/")
+        if not local.startswith("/"):
+            raise ValueError(f"第 {index} 项的 local 必须以 / 开头")
+        if local in seen:
+            raise ValueError(f"local 重复：{local}")
+        seen.add(local)
+        rule = {"local": local}
+        for key in ("alist", "cd2"):
+            value = item.get(key)
+            if value is None:
+                continue
+            remote = str(value).strip().rstrip("/")
+            # 空串（或 "/"）表示「去掉 local 前缀后原样拼」，必须能表达出来
+            rule[key] = "" if remote in ("", "/") else "/" + remote.lstrip("/")
+        if "alist" not in rule and "cd2" not in rule:
+            raise ValueError(f"{local}: 至少给 alist 或 cd2 一个目标路径")
+        cleaned.append(rule)
+    cleaned.sort(key=lambda rule: len(rule["local"]), reverse=True)
+    return cleaned
+
+
 def _validate_custom_libraries(raw: Any) -> List[Dict[str, Any]]:
-    """可视化自定义库的唯一写入口径：校验并规范化，不接收额外字段。"""
+    """自定义媒体库的唯一写入口径：校验并规范化（Saved Filters 同口径）。
+
+    一条自定义库 = 一个实体类型 + 一组筛选条件 + 可选默认排序：
+
+        {id, name, mode, filter, find, source}
+
+    - `mode`：`scenes|performers|studios|movies`（决定它是场景库还是磁贴库）；
+    - `filter`：**Stash 已保存筛选器的 `object_filter` 原样形状**（见
+      `library_filters`），翻译成 GraphQL 在查询时做；
+    - `find`：`{sort, direction}`，客户端没发 SortBy 时的默认排序；
+    - `source`：来源已保存筛选器 id（导入时记录，用于去重/回溯）。
+
+    旧配置（`tags`/`logic`/`paths`）继续接受：没有 `filter` 时现场换算成
+    `{tags:{…items(label)…}, path:{…正则…}}`，之后统一走 filter 一条路。
+    """
     if not isinstance(raw, list):
         raise ValueError("expect list")
     cleaned: List[Dict[str, Any]] = []
@@ -448,28 +544,47 @@ def _validate_custom_libraries(raw: Any) -> List[Dict[str, Any]]:
             raise ValueError(f"第 {index} 项的 id 须为 clib-小写字母/数字")
         if not name:
             raise ValueError(f"第 {index} 项缺少媒体库名称")
-        raw_tags = item.get("tags") or []
-        if isinstance(raw_tags, str):
-            raw_tags = re.split(r"[,，]", raw_tags)
-        if not isinstance(raw_tags, list):
-            raise ValueError(f"{name}: tags 必须是列表或逗号分隔文本")
-        tags = []
-        for tag in raw_tags:
-            value = str(tag).strip()
-            if value and value not in tags:
-                tags.append(value)
-        if not tags:
-            raise ValueError(f"{name}: 至少需要一个标签")
+        mode = str(item.get("mode") or "scenes").strip().lower()
+        if mode not in LIBRARY_MODES:
+            raise ValueError(f"{name}: 库类型必须是 " + " / ".join(LIBRARY_MODES))
         if lib_id in seen_ids:
             raise ValueError(f"媒体库 id 重复：{lib_id}")
         if name.casefold() in seen_names:
             raise ValueError(f"媒体库名称重复：{name}")
+        raw_filter = item.get("filter")
+        if isinstance(raw_filter, dict) and raw_filter:
+            try:
+                library_filter = normalise_library_filter(raw_filter)
+            except ValueError as exc:
+                raise ValueError(f"{name}: {exc}") from exc
+        else:
+            # 旧配置（标签/路径）或空筛选器
+            legacy = {**item, "mode": mode}
+            library_filter = normalise_library_filter(library_legacy_filter(legacy))
+        library_find: Dict[str, str] = {}
+        raw_find = item.get("find")
+        if isinstance(raw_find, dict):
+            sort = str(raw_find.get("sort") or "").strip().lower()
+            direction = str(raw_find.get("direction") or "").strip().upper()
+            if sort:
+                if sort not in LIBRARY_SORT_FIELDS.get(mode, set()) and not re.fullmatch(
+                        r"random_\d+", sort):
+                    raise ValueError(f"{name}: {mode} 不支持按 {sort} 排序")
+                library_find["sort"] = sort
+            if direction in {"ASC", "DESC"}:
+                library_find["direction"] = direction
+            elif direction:
+                raise ValueError(f"{name}: 排序方向必须是 ASC 或 DESC")
+        entry: Dict[str, Any] = {"id": lib_id, "name": name, "mode": mode,
+                                 "filter": library_filter}
+        if library_find:
+            entry["find"] = library_find
+        source = str(item.get("source") or "").strip()
+        if source:
+            entry["source"] = source
         seen_ids.add(lib_id)
         seen_names.add(name.casefold())
-        logic = str(item.get("logic") or "any").lower()
-        if logic not in {"any", "all"}:
-            raise ValueError(f"{name}: logic 必须是 any 或 all")
-        cleaned.append({"id": lib_id, "name": name, "tags": tags, "logic": logic})
+        cleaned.append(entry)
     return cleaned
 
 
@@ -574,7 +689,8 @@ def _migrate_tag_groups(data: Dict[str, Any]) -> None:
         while f"clib-{index}" in used:
             index += 1
         lib_id = f"clib-{index}"
-        libs.append({"id": lib_id, "name": name, "tags": [name], "logic": "any"})
+        libs.append({"id": lib_id, "name": name, "tags": [name], "logic": "any",
+                     "paths": []})
         by_name[name.casefold()] = lib_id
         mapping[name] = lib_id
     data["CUSTOM_LIBRARIES"] = libs
@@ -600,3 +716,44 @@ def _migrate_tag_groups(data: Dict[str, Any]) -> None:
             else:
                 mapped.append(key)
         data["PUBLIC_HIDE_LIBRARIES"] = list(dict.fromkeys(mapped))
+
+
+def _migrate_custom_libraries(data: Dict[str, Any]) -> None:
+    """旧自定义库（tags/logic/paths）→ Saved Filters 口径的 filter（一次性、幂等）。
+
+    2026-12 起自定义库的筛选条件与 Stash 已保存筛选器同构（`library_filters`），
+    能力从「标签 + 路径」扩到筛选面板的全部字段。老配置在这里换算：
+
+    - `tags` + `logic` → `{"tags": {modifier, value:{items:[{label}], depth:0}}}`，
+      只写标签名（配置里不放 Stash 内部 id），查询时按名字换 id；
+    - `paths` → `{"path": {value: 前缀正则, modifier: MATCHES_REGEX}}`。
+
+    换算后删掉 `tags/logic/paths` 三个键，运行期只认 `filter`（单一代码路径）。
+    换算失败不回滚配置：记下原键、留空 filter，管理界面会显示「未设置条件」。
+    """
+    raw = data.get("CUSTOM_LIBRARIES")
+    if not isinstance(raw, list):
+        return
+    changed = False
+    out: List[Dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        if "mode" not in entry:
+            entry["mode"] = library_mode_of(entry)
+            changed = True
+        if not isinstance(entry.get("filter"), dict):
+            try:
+                converted = normalise_library_filter(library_legacy_filter(entry))
+            except ValueError:
+                converted = {}
+            entry["filter"] = converted
+            changed = True
+        for old in ("tags", "logic", "paths"):
+            if old in entry:
+                entry.pop(old, None)
+                changed = True
+        out.append(entry)
+    if changed:
+        data["CUSTOM_LIBRARIES"] = out

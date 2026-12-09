@@ -26,6 +26,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from .. import runtime
+from ... import library_filters, library_paths
 from ..mapping.genre import genre_allowed_names
 from ..runtime import stash_query
 from ..util.sortmap import folder_sort_field, sort_direction
@@ -111,6 +112,35 @@ def _custom_library(request: Request, lib_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+_LIB_ENTITY_QUERY = {
+    "tag": ("findTags", "tags", "tag_filter"),
+    "performer": ("findPerformers", "performers", "performer_filter"),
+    "studio": ("findStudios", "studios", "studio_filter"),
+    "movie": ("findMovies", "movies", "movie_filter"),
+    "gallery": ("findGalleries", "galleries", "gallery_filter"),
+}
+
+
+async def _resolve_library_entity(kind: str, name: str) -> Optional[str]:
+    """自定义库筛选条件里的「名字 → id」（旧配置只存标签名时用）。"""
+    spec = _LIB_ENTITY_QUERY.get(kind)
+    label = str(name or "").strip()
+    if not spec or not label:
+        return None
+    finder, plural, arg = spec
+    res = await stash_query(
+        f"query($n: String!) {{ {finder}({arg}: {{name: {{value: $n, modifier: EQUALS}}}})"
+        f" {{ {plural} {{ id name }} }} }}", {"n": label})
+    rows = ((res or {}).get("data", {}).get(finder) or {}).get(plural) or []
+    match = next((r for r in rows
+                  if str(r.get("name") or "").strip().casefold() == label.casefold()), None)
+    return str(match["id"]) if match and match.get("id") is not None else None
+
+
+def _filter_resolver():
+    return _resolve_library_entity
+
+
 async def scene_filter_clause_for_parent(request: Request, parent_id: Optional[str]):
     """ParentId → Stash `scene_filter:` 子句 + 变量；全局/未知返回 (None, None)。
 
@@ -136,15 +166,19 @@ async def scene_filter_clause_for_parent(request: Request, parent_id: Optional[s
                 {"ids": [parent_id.split("-", 1)[1]]})
 
     if parent_id.startswith("clib-"):
-        # 自定义媒体库：多标签并集/交集（tags 全部先换成 Stash tag id）
+        # 自定义媒体库：筛选条件与 Stash「已保存筛选器」同构，整体作为
+        # `SceneFilterType` 变量传下去（只有这一条路，不再分标签/路径两支）。
         lib = _custom_library(request, parent_id)
         if not lib:
             return None, None
-        ids = [tid for tid in [await _tag_id_by_name(t) for t in lib.get("tags") or []] if tid]
-        if not ids:
+        if library_filters.is_container(lib):
+            # 演员/工作室/合集型库不是场景父级
             return None, None
-        modifier = "INCLUDES_ALL" if str(lib.get("logic", "any")).lower() == "all" else "INCLUDES"
-        return "scene_filter: {tags: {value: $ids, modifier: " + modifier + "}}", {"ids": ids}
+        scope = await library_filters.to_graphql(
+            library_filters.filter_of(lib), "scenes", _filter_resolver())
+        if not scope:
+            return None, None
+        return "scene_filter: $sf", {"sf": scope}
 
     if not parent_id.startswith("tag-"):
         return None, None
@@ -223,9 +257,21 @@ async def _global_filter_data():
     return tag_counts, _year(oldest_res), _year(newest_res)
 
 
+def _var_decl(variables: Optional[Dict[str, Any]]) -> str:
+    """作用域子句的 GraphQL 变量声明（含括号）。
+
+    变量类型不能硬写 `$ids: [ID!]`：按文件路径圈的自定义库带的是
+    `$pathre: String!`（见 `library_paths.VAR_TYPES`；`StringCriterionInput.value`
+    是 `String!`，声明成可空的 `String` 会被 Stash 直接 400）。声明了子句没引用的变量
+    Stash 会回 `Variable "$x" is never used`，所以只按 clause 变量表声明。
+    """
+    decl = library_paths.var_decls(variables)
+    return f"({decl})" if decl else ""
+
+
 async def _scoped_filter_data(clause: str, cvars: Optional[Dict[str, Any]]):
     """父级作用域口径：一次拉全该父级场景的 (date, tags)，本地聚合。"""
-    q = ("query ScopedFilterData($ids: [ID!]) { findScenes(" + clause
+    q = ("query ScopedFilterData" + _var_decl(cvars) + " { findScenes(" + clause
          + ", filter: {per_page: -1}) { scenes { date tags { name } } } }")
     res = await stash_query(q, cvars)
     scenes = ((res or {}).get("data", {}).get("findScenes") or {}).get("scenes") or []
@@ -315,7 +361,7 @@ async def endpoint_tags(request: Request):
         excludes = _filter_exclude_set_lower()
 
         if clause:
-            q = ("query FindSceneTags($ids: [ID!]) { findScenes(" + clause
+            q = ("query FindSceneTags" + _var_decl(cvars) + " { findScenes(" + clause
                  + ", filter: {per_page: -1}) { scenes { tags { id name } } } }")
             res = await stash_query(q, cvars)
             scenes = ((res or {}).get("data", {}).get("findScenes") or {}).get("scenes") or []
@@ -376,7 +422,7 @@ async def endpoint_genres(request: Request):
         clause, cvars = await scene_filter_clause_for_parent(request, parent_id)
 
         if clause:
-            q = ("query FindSceneTags($ids: [ID!]) { findScenes(" + clause
+            q = ("query FindSceneTags" + _var_decl(cvars) + " { findScenes(" + clause
                  + ", filter: {per_page: -1}) { scenes { tags { id name } } } }")
             res = await stash_query(q, cvars)
             scenes = ((res or {}).get("data", {}).get("findScenes") or {}).get("scenes") or []
@@ -511,7 +557,7 @@ async def endpoint_studios(request: Request):
     try:
         clause, cvars = await scene_filter_clause_for_parent(request, parent_id)
         if clause:
-            q = ("query FindSceneStudios($ids: [ID!]) { findScenes(" + clause
+            q = ("query FindSceneStudios" + _var_decl(cvars) + " { findScenes(" + clause
                  + ", filter: {per_page: -1}) { scenes { studio { id name } } } }")
             res = await stash_query(q, cvars)
             scenes = ((res or {}).get("data", {}).get("findScenes") or {}).get("scenes") or []

@@ -6,6 +6,7 @@ export const ROUTE_META = [
   { path: '/', name: 'dashboard', title: '概览', group: '总览', icon: 'home' },
   { path: '/gateway', name: 'gateway', title: 'Emby 网关', group: '总览', feature: 'emby-gateway', icon: 'server' },
   { path: '/diagnostics', name: 'diagnostics', title: '诊断', group: '总览', feature: 'diagnostics', icon: 'activity' },
+  { path: '/stream-link', name: 'stream-link', title: '直链加速', group: '总览', feature: 'stream-link', icon: 'zap' },
   { path: '/settings', name: 'settings', title: '设置', group: '系统', icon: 'settings' },
   { path: '/logs', name: 'logs', title: '日志', group: '系统', icon: 'file-text' },
 ]

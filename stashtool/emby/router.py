@@ -18,6 +18,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from . import compat, dto, runtime
+from .. import library_filters, library_paths
 from .auth import client_token, require_client_auth
 from . import library_cards
 from .public_mode import (
@@ -35,6 +36,7 @@ from .endpoints import similar as similar_endpoints
 from .endpoints import stubs_extra as stub_endpoints
 from .endpoints import theme_media as theme_endpoints
 from .mapping import genre as genre_map
+from . import stream_link
 from .mapping.scene import format_jellyfin_item, is_group_favorite, is_series_scene
 from .mapping.user import build_user_dto
 from .util import folder_tree
@@ -109,9 +111,12 @@ def _sort(request: Request, context: str = "scenes", parent_id: str = "") -> Tup
         if parent_id.startswith("tag-"):
             raw = "playcount"
         elif parent_id.startswith("clib-"):
-            # 自定义库是 tag-* 磁贴库的合并版，默认序沿用 sjp 的
-            # TAG_GROUPS_DEFAULT_SORT = PlayCount（上游 sjp 实测；别用 PremiereDate，
-            # 那只是它「认不出父级」时的兜底）
+            # 自定义库可以在配置里带默认排序（导入已保存筛选器时连排序一起搬过来）；
+            # 没配时沿用 sjp 的 TAG_GROUPS_DEFAULT_SORT = PlayCount。
+            lib = _custom_library_by_id(_settings(request), parent_id)
+            default = library_filters.find_of(lib) if lib else {}
+            if default.get("sort"):
+                return default["sort"], default.get("direction") or "DESC"
             raw = "playcount"
         else:
             raw = "datecreated" if context == "scenes" else "sortname"
@@ -155,6 +160,79 @@ async def _custom_library(request: Request, lib_id: str) -> Optional[Dict[str, A
     return None
 
 
+def _custom_library_by_id(settings, lib_id: str) -> Optional[Dict[str, Any]]:
+    for lib in settings.get("CUSTOM_LIBRARIES") or []:
+        if isinstance(lib, dict) and lib.get("id") == lib_id:
+            return lib
+    return None
+
+
+async def _custom_container(request: Request, parent_id: str) -> Optional[Dict[str, Any]]:
+    """自定义库里的「磁贴型」库（演员/工作室/合集）→ 返回该库配置，否则 None。"""
+    if not parent_id.startswith("clib-"):
+        return None
+    lib = _custom_library_by_id(_settings(request), parent_id)
+    if lib and library_filters.is_container(lib):
+        return lib
+    return None
+
+
+# 名字 → Stash id 的解析（旧配置只存标签名；导入的筛选器自带 id，一般用不到）
+_ENTITY_SPEC = {
+    "tag": ("findTags", "tags", "tag_filter"),
+    "performer": ("findPerformers", "performers", "performer_filter"),
+    "studio": ("findStudios", "studios", "studio_filter"),
+    "movie": ("findMovies", "movies", "movie_filter"),
+    "group": ("findGroups", "groups", "group_filter"),
+    "gallery": ("findGalleries", "galleries", "gallery_filter"),
+}
+_ENTITY_TTL = 900.0
+_ENTITY_CACHE: Dict[Tuple[str, str], Tuple[float, Optional[str]]] = {}
+
+
+async def _entity_id(stash, kind: str, name: str) -> Optional[str]:
+    """实体名 → id（大小写不敏感二次匹配；15 分钟缓存）。"""
+    label = str(name or "").strip()
+    if not label:
+        return None
+    key = (kind, label.casefold())
+    now = time.time()
+    hit = _ENTITY_CACHE.get(key)
+    if hit and hit[0] > now:
+        return hit[1]
+    spec = _ENTITY_SPEC.get(kind)
+    if not spec:
+        return None
+    finder, plural, arg = spec
+    try:
+        data = await stash.query(
+            f"query($n: String!) {{ {finder}({arg}: {{name: {{value: $n, modifier: EQUALS}}}})"
+            f" {{ {plural} {{ id name }} }} }}", {"n": label})
+    except Exception as exc:  # 名字里带 GraphQL 特殊字符不该让整页挂掉
+        log.debug("library filter: 解析 %s「%s」失败：%s", kind, label, exc)
+        return None
+    rows = ((data or {}).get(finder) or {}).get(plural) or []
+    match = next((r for r in rows
+                  if str(r.get("name") or "").strip().casefold() == label.casefold()), None)
+    ident = str(match["id"]) if match and match.get("id") is not None else None
+    _ENTITY_CACHE[key] = (now + _ENTITY_TTL, ident)
+    return ident
+
+
+def _filter_resolver(stash):
+    """给 `library_filters.to_graphql` 用的解析回调。"""
+    async def resolve(kind: str, name: str) -> Optional[str]:
+        return await _entity_id(stash, kind, name)
+    return resolve
+
+
+async def _library_scope(request: Request, lib: Dict[str, Any]) -> Dict[str, Any]:
+    """自定义库 → 该实体类型的 GraphQL 过滤输入（保存筛选器形状的翻译）。"""
+    mode = library_filters.mode_of(lib)
+    raw = library_filters.filter_of(lib)
+    return await library_filters.to_graphql(raw, mode, _filter_resolver(_stash(request)))
+
+
 async def _scene_scope(request: Request, parent_id: str) -> Dict[str, Any]:
     """ParentId → Stash scene_filter 的一部分。"""
     stash = _stash(request)
@@ -176,10 +254,10 @@ async def _scene_scope(request: Request, parent_id: str) -> Dict[str, Any]:
         lib = await _custom_library(request, parent_id)
         if not lib:
             return {}
-        ids = [await _tag_id(stash, t) for t in lib.get("tags") or []]
-        ids = [t for t in ids if t]
-        modifier = "INCLUDES_ALL" if str(lib.get("logic", "any")).lower() == "all" else "INCLUDES"
-        return {"tags": {"value": ids, "modifier": modifier}}
+        if library_filters.is_container(lib):
+            # 磁贴型自定义库（演员/工作室/合集）不是场景父级
+            return {}
+        return await _library_scope(request, lib)
     return {}
 
 
@@ -206,7 +284,10 @@ def libraries(settings, request: Optional[Request] = None,
                         if isinstance(l, dict) and l.get("id") == lib_id), None)
             if lib:
                 out.append({"id": lib_id, "name": lib.get("name") or lib_id,
-                            "collection_type": "movies"})
+                            # 场景库/合集库都是「影片」型（CollectionType=movies）；
+                            # 演员/工作室是磁贴型（与内置同名库一致）
+                            "collection_type": "" if library_filters.mode_of(lib) in
+                            {"performers", "studios"} else "movies"})
             continue
         if lib_id in tiles:
             out.append(tiles[lib_id])
@@ -485,6 +566,9 @@ async def _items(request: Request) -> Any:
         return await _folder_view(request, parent_id, parent_id, "", limit, start)
 
     if parent_id:
+        if await _custom_container(request, parent_id):
+            # 自定义的演员/工作室/合集库：和内置磁贴库同一套列表
+            return await _folders(request, parent_id, limit, start, q)
         if "boxset" in type_items:
             return await _folders(request, "stash-groups", limit, start, q)
         if "genre" in type_items:
@@ -685,10 +769,21 @@ def _folder_sort(request: Request, parent_id: str, sort: Optional[str] = None,
     if sort:
         return sort, direction or "ASC"
     q = request.query_params
-    kind = ("performer" if parent_id == "stash-performers"
-            else "studio" if parent_id == "stash-studios"
-            else "group")
+    kind = "group"
+    lib = _custom_library_by_id(_settings(request), parent_id) if parent_id.startswith("clib-") else None
+    if lib:
+        kind = {"performers": "performer", "studios": "studio",
+                "movies": "group"}.get(library_filters.mode_of(lib), "group")
+    elif parent_id == "stash-performers":
+        kind = "performer"
+    elif parent_id == "stash-studios":
+        kind = "studio"
     raw = q.get("SortBy") or q.get("sortBy") or ""
+    if not raw and lib:
+        # 自定义库可以带默认排序（导入已保存筛选器时连排序一起搬过来）
+        default = library_filters.find_of(lib)
+        if default.get("sort"):
+            return default["sort"], default.get("direction") or "ASC"
     return (folder_sort_field(raw, kind),
             sort_direction(q.get("SortOrder") or q.get("sortOrder") or ""))
 
@@ -743,6 +838,81 @@ async def _performer_marker_page(request: Request, marker: str, limit: int, star
             "StartIndex": start}
 
 
+_CONTAINER_FIELDS = {
+    "performers": "id name image_path scene_count favorite birthdate",
+    "studios": "id name image_path scene_count favorite",
+    "movies": "id name scene_count tags { name }",
+}
+_CONTAINER_PREFIX = {"performers": "performer", "studios": "studio", "movies": "group"}
+
+
+async def _custom_folders(request: Request, lib: Dict[str, Any], limit: int, start: int,
+                          q: str, sort: Optional[str] = None,
+                          direction: Optional[str] = None) -> Dict[str, Any]:
+    """自定义的演员/工作室/合集库 → 磁贴列表（与内置同名库同一套 DTO）。
+
+    筛选条件走 `library_filters` 翻译出来的 `performer_filter`/`studio_filter`/
+    `movie_filter`；「收藏」tab 与内置库同口径（演员/工作室用原生 favorite，
+    合集用 FAVORITE_TAG 标签）。
+    """
+    stash = _stash(request)
+    mode = library_filters.mode_of(lib)
+    spec = library_filters.MODES[mode]
+    sort, direction = _folder_sort(request, lib["id"], sort, direction)
+    page = start // max(1, limit) + 1
+    flt: Dict[str, Any] = {"per_page": limit, "page": page,
+                           "sort": sort, "direction": direction}
+    if q:
+        flt["q"] = q
+
+    scope = await _library_scope(request, lib)
+    if scene_filters.wants_favorite(request):
+        if mode == "performers":
+            scope["filter_favorites"] = True
+        elif mode == "studios":
+            scope["favorite"] = True
+        elif mode == "movies" and runtime.FAVORITE_TAG:
+            gtag = await _tag_id(stash, runtime.FAVORITE_TAG) or "0"
+            scope = scene_filters.merge(scope, {
+                "tags": {"value": [gtag], "modifier": "INCLUDES", "depth": -1}})
+
+    args = "filter: $f"
+    decl = "$f: FindFilterType"
+    variables: Dict[str, Any] = {"f": flt}
+    if scope:
+        args = f"{spec['filter_arg']}: $flt, " + args
+        decl += f", $flt: {spec['filter_var']}"
+        variables["flt"] = scope
+
+    data = await stash.query(
+        f"query({decl}) {{ {spec['finder']}({args}) {{ count "
+        f"{spec['plural']} {{ {_CONTAINER_FIELDS[mode]} }} }} }}", variables)
+    payload = (data or {}).get(spec["finder"]) or {}
+    prefix = _CONTAINER_PREFIX[mode]
+    items_out: List[Dict[str, Any]] = []
+    for row in payload.get(spec["plural"]) or []:
+        ident = row.get("id")
+        if ident is None:
+            continue
+        if mode == "movies":
+            items_out.append(compat.boxset_dto(
+                f"{prefix}-{ident}", row.get("name") or "",
+                scene_count=row.get("scene_count") or 0,
+                favorite=is_group_favorite(row),
+                sort_name=sort_name_for(row.get("name") or "")))
+        else:
+            items_out.append(compat.boxset_dto(
+                f"{prefix}-{ident}", row.get("name") or "",
+                scene_count=row.get("scene_count") or 0,
+                image=bool(row.get("image_path")),
+                birthdate=row.get("birthdate") if mode == "performers" else None,
+                favorite=bool(row.get("favorite")),
+                sort_name=sort_name_for(row.get("name") or "")))
+    return {"Items": items_out,
+            "TotalRecordCount": int(payload.get("count") or len(items_out)),
+            "StartIndex": start}
+
+
 async def _folders(request: Request, parent_id: str, limit: int, start: int, q: str,
                    sort: Optional[str] = None,
                    direction: Optional[str] = None) -> Dict[str, Any]:
@@ -754,6 +924,9 @@ async def _folders(request: Request, parent_id: str, limit: int, start: int, q: 
     演员多 PremiereDate/ProductionYear（birthdate 推出）。
     工作室只列 scene_count > 0 的（空壳网络/片商子品牌不占磁贴）。
     """
+    container = await _custom_container(request, parent_id)
+    if container:
+        return await _custom_folders(request, container, limit, start, q, sort, direction)
     stash = _stash(request)
     settings = _settings(request)
     fav = scene_filters.wants_favorite(request)
@@ -1110,6 +1283,20 @@ async def _library_item_count(request: Request, lib_id: str) -> int:
     """
     stash = _stash(request)
     try:
+        lib = _custom_library_by_id(_settings(request), lib_id)
+        if lib and library_filters.is_container(lib):
+            mode = library_filters.mode_of(lib)
+            spec = library_filters.MODES[mode]
+            scope = await _library_scope(request, lib)
+            if scope:
+                data = await stash.query(
+                    f"query($flt: {spec['filter_var']}) {{ {spec['finder']}"
+                    f"({spec['filter_arg']}: $flt, filter: {{per_page: 1}}) {{ count }} }}",
+                    {"flt": scope})
+            else:
+                data = await stash.query(
+                    f"query {{ {spec['finder']}(filter: {{per_page: 1}}) {{ count }} }}")
+            return int(((data or {}).get(spec["finder"]) or {}).get("count") or 0)
         if lib_id == "stash-performers":
             data = await stash.query(
                 "query { findPerformers(filter: {per_page: 1}) { count } }")
@@ -1280,7 +1467,7 @@ async def item_image(item_id: str, image_type: str, request: Request,
 
 
 # 原生客户端 UA：命中这些就不是 Emby 网页端（网页端图片请求不带 X-Emby-Client，
-# 只能靠 UA 判）。与上游 sjp 的 is_emby_web 同一份名单。
+# 只能靠 UA 判）。与 上游 sjp 的 is_emby_web 同一份名单。
 _NATIVE_UA_MARKERS = ("dalvik", "yamby", "infuse", "swiftfin", "senplayer",
                       "okhttp", "exoplayer", "python-urllib", "curl/", "kxmovie")
 
@@ -1393,7 +1580,7 @@ async def _image_fallback(stash, item_id: str, image_type: str
     if item_id.startswith("group-"):
         return generate_placeholder_icon("group")
     # tagitem（标签库条目）用窄版文字卡；其余（genre / 播放列表）用宽版，
-    # 与上游 sjp 的 generate_filter_icon / generate_text_icon 分工一致。
+    # 与 上游 sjp 的 generate_filter_icon / generate_text_icon 分工一致。
     icon = generate_filter_icon if item_id.startswith(("tagitem-", "filter-", "playlist-")) \
         else generate_text_icon
     raw = _raw_stash_id(item_id)
@@ -1466,7 +1653,7 @@ async def _playlist_cover_path(stash, item_id: str) -> Optional[str]:
 
 def _raw_stash_id(item_id: str) -> str:
     """`performer-123` / `person-123` / `person-performer-123` / `season-9-2`
-    → Stash 里的裸 id（season 取工作室 id，与上游 sjp 一致）。"""
+    → Stash 里的裸 id（season 取工作室 id，与 上游 sjp 一致）。"""
     for prefix in ("person-performer-", "performer-", "person-", "scene-", "studio-",
                    "series-", "season-", "group-", "genre-", "tagitem-", "playlist-"):
         if item_id.startswith(prefix):
@@ -1639,6 +1826,67 @@ async def playback_info(item_id: str, request: Request, user_id: str = ""):
     return playback_payload(item_id, scene, public_test_video_url(_settings(request)))
 
 
+# 上游 3xx 与「回什么 Content-Type」这类小工具放这里，供 stream / alist-d 共用
+def _upstream_location(stash, location: str) -> str:
+    """把 Stash 302 的 Location 归一成客户端能直接用的绝对地址。"""
+    target = str(location or "").strip()
+    if not target:
+        return ""
+    base = str(stash.base or "").rstrip("/")
+    if target.startswith("//"):
+        # 协议相对地址：沿用 Stash 自己的协议
+        return ("https:" if base.lower().startswith("https") else "http:") + target
+    if target.lower().startswith(("http://", "https://")):
+        return target
+    return base + (target if target.startswith("/") else "/" + target)
+
+
+def _video_ctype(resp, request) -> str:
+    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if ctype and ctype != "application/octet-stream":
+        return ctype
+    # 网盘 CDN 一律回 octet-stream：按扩展名改写，否则浏览器当附件下载
+    suffix = os.path.splitext(request.url.path)[1].lower()
+    return {".mp4": "video/mp4", ".m4v": "video/mp4", ".mkv": "video/x-matroska",
+            ".webm": "video/webm", ".ts": "video/mp2t", ".mov": "video/quicktime",
+            ".m3u8": "application/vnd.apple.mpegurl"}.get(suffix, "video/mp4")
+
+
+def _stream_from(cm, resp, request) -> StreamingResponse:
+    """把上游响应包装成 StreamingResponse；**调用方必须把 cm 的收尾交给它**。"""
+    passthrough = {k: v for k, v in resp.headers.items()
+                   if k.lower() in {"content-length", "content-range",
+                                    "accept-ranges", "etag", "last-modified"}}
+    passthrough["accept-ranges"] = passthrough.get("accept-ranges") or "bytes"
+
+    async def _body():
+        # 上游连接必须活到 body 发完：在生成器里收尾，不能提前 __aexit__
+        try:
+            async for chunk in resp.aiter_raw():
+                yield chunk
+        finally:
+            await cm.__aexit__(None, None, None)
+
+    return StreamingResponse(_body(), status_code=resp.status_code,
+                             headers=passthrough, media_type=_video_ctype(resp, request))
+
+
+async def _proxy_scene_stream(stash, raw: str, request: Request, headers: Dict[str, str]):
+    """服务器跟 302 取字节再转发（`STREAM_MODE=proxy` 与所有兜底共用）。"""
+    cm = await stash.open(f"/scene/{raw}/stream", headers, follow_redirects=True, timeout=60.0)
+    resp = await cm.__aenter__()
+    handed_off = False
+    try:
+        if resp.status_code >= 400:
+            return Response(status_code=resp.status_code)
+        streamed = _stream_from(cm, resp, request)
+        handed_off = True
+        return streamed
+    finally:
+        if not handed_off:
+            await cm.__aexit__(None, None, None)
+
+
 @router.get("/Videos/{item_id}/stream")
 @router.get("/videos/{item_id}/stream")
 @router.get("/Videos/{item_id}/stream.{ext}")
@@ -1649,8 +1897,18 @@ async def video_stream(item_id: str, request: Request, ext: str = ""):
     MX Player / Infuse / 4XVR 这类客户端拿的是 `Videos/{id}/stream.mp4?static=true`；
     没有 `.{ext}` 变体时请求落 catch-all，客户端收到一段 JSON 当视频，表现是
     「拉起就失败」或网页端「没有可用的兼容流」。ext 只用于 Content-Type 判断。
+
+    取流顺序（`STREAM_MODE`，见「Emby 网关 → 直链加速」）：
+    1. `alist` / `cd2`：自己映射路径算直链（原 stash2Alist 的完整能力）；
+    2. `redirect`（默认）：Stash 的 302 `Location` 原样透传给客户端，
+       服务器既不下行也不上行视频流量；网页端靠 `webclient.py` 的播放器补丁
+       去掉 `<video>` 的 crossOrigin，否则跨域直链会被 CORS 拦；
+    3. `proxy`：服务器跟 302 转发字节（客户端连不到网盘时的兜底）。
+    直链协议与页面不一致（https 页面 + http 直链 = 浏览器拦混合内容）时，
+    自动往后落一级，绝不把浏览器会拦的地址丢给播放器。
     """
-    public_url = public_test_video_url(_settings(request))
+    settings = _settings(request)
+    public_url = public_test_video_url(settings)
     if public_url:
         # 不只改 PlaybackInfo：直接请求真实流/下载/卡片预览也统一去公开测试片。
         return RedirectResponse(public_url, status_code=302)
@@ -1663,41 +1921,80 @@ async def video_stream(item_id: str, request: Request, ext: str = ""):
     headers = {}
     if request.headers.get("range"):
         headers["Range"] = request.headers["range"]
-    # 必须自己跟 302 把字节转发给客户端：Stash 会 302 到网盘 CDN，
-    # 直接回 302 让客户端去连 CDN，浏览器/播放器拿到的是跨域直链，
-    # 网页端表现为「没有可用的兼容流」，第三方播放器则是「拉起就失败」。
-    cm = await stash.open(f"/scene/{raw}/stream", headers, follow_redirects=True,
-                          timeout=60.0)
-    resp = await cm.__aenter__()
-    try:
-        if resp.status_code >= 400:
-            await cm.__aexit__(None, None, None)
-            return Response(status_code=resp.status_code)
-        passthrough = {k: v for k, v in resp.headers.items()
-                       if k.lower() in {"content-length", "content-range",
-                                        "accept-ranges", "etag", "last-modified"}}
-        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-        if not ctype or ctype == "application/octet-stream":
-            # 网盘 CDN 一律回 octet-stream：按扩展名改写，否则浏览器当附件下载
-            ext = os.path.splitext(request.url.path)[1].lower()
-            ctype = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mkv": "video/x-matroska",
-                     ".webm": "video/webm", ".ts": "video/mp2t", ".mov": "video/quicktime",
-                     ".m3u8": "application/vnd.apple.mpegurl"}.get(ext, "video/mp4")
-        passthrough["accept-ranges"] = passthrough.get("accept-ranges") or "bytes"
 
-        async def _body():
-            # 上游连接必须活到 body 发完：在生成器里收尾，不能提前 __aexit__
-            try:
-                async for chunk in resp.aiter_raw():
-                    yield chunk
-            finally:
+    mode = stream_link.mode_of(settings)
+    if mode in ("alist", "cd2"):
+        target, info = await stream_link.resolve(settings, request, stash, raw)
+        if target and not stream_link.scheme_mismatch(request, target):
+            log.info("直链直通 %s → %.140s（%s）", item_id, target,
+                     info.get("reason") or "ok")
+            return RedirectResponse(target, status_code=302)
+        if target:
+            log.info("直链与页面协议不一致（页面 %s、直链 %.60s），回落",
+                     stream_link.page_scheme(request), target)
+        else:
+            log.info("直链不可用，回落（%s）：%s", info.get("reason"), item_id)
+
+    if mode != "proxy":
+        cm = await stash.open(f"/scene/{raw}/stream", headers,
+                              follow_redirects=False, timeout=60.0)
+        resp = await cm.__aenter__()
+        handed_off = False
+        try:
+            if resp.status_code in stream_link.REDIRECT_CODES:
+                target = _upstream_location(stash, resp.headers.get("location", ""))
+                if target and not stream_link.scheme_mismatch(request, target):
+                    # 直通：Location 原样给客户端（网盘 CDN 支持 Range，拖进度条照常）
+                    code = resp.status_code if resp.status_code in (307, 308) else 302
+                    return RedirectResponse(target, status_code=code)
+                if target:
+                    log.info("Stash 直链也是 http（页面 https），改走代理：%s", item_id)
+                    await cm.__aexit__(None, None, None)
+                    handed_off = True
+                    return await _proxy_scene_stream(stash, raw, request, headers)
+            elif resp.status_code >= 400:
+                return Response(status_code=resp.status_code)
+            else:
+                # 原生 Stash 不 302：它自己从挂载读字节（200）→ 直接转发，别二次请求
+                streamed = _stream_from(cm, resp, request)
+                handed_off = True
+                return streamed
+        finally:
+            if not handed_off:
                 await cm.__aexit__(None, None, None)
 
-        return StreamingResponse(_body(), status_code=resp.status_code,
-                                 headers=passthrough, media_type=ctype)
-    except Exception:
-        await cm.__aexit__(None, None, None)
-        raise
+    return await _proxy_scene_stream(stash, raw, request, headers)
+
+
+@router.get("/alist-d/{stash_path:path}")
+async def alist_download(stash_path: str, request: Request):
+    """Alist 直接回字节（本地存储等不支持 302 的驱动）时，由本服务代取。"""
+    settings = _settings(request)
+    base = str(settings.get("ALIST_URL") or "").strip().rstrip("/")
+    if not base:
+        return Response(status_code=404)
+    headers = {"Accept-Encoding": "identity"}
+    user_agent = request.headers.get("user-agent")
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    token = str(settings.get("ALIST_TOKEN") or "")
+    if token:
+        headers["Authorization"] = token
+    if request.headers.get("range"):
+        headers["Range"] = request.headers["range"]
+    url = f"{base}/d/{stream_link.encode_path(stash_path)}"
+    cm = stream_link.client().stream("GET", url, headers=headers, follow_redirects=True)
+    resp = await cm.__aenter__()
+    handed_off = False
+    try:
+        if resp.status_code >= 400:
+            return Response(status_code=resp.status_code)
+        streamed = _stream_from(cm, resp, request)
+        handed_off = True
+        return streamed
+    finally:
+        if not handed_off:
+            await cm.__aexit__(None, None, None)
 
 
 @router.get("/Items/{item_id}/Download")

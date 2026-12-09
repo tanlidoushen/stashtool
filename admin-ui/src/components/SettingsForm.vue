@@ -118,6 +118,21 @@ function reset() {
   message.value = ''
 }
 
+// 自定义库「从 Stash 导入」是立即写盘的：只把这一项的 values/saved 同步成服务器状态，
+// 不能整页 load()（会连带丢掉其它字段的未保存修改）。
+async function reloadLibraries() {
+  const field = (props.schema.fields || []).find(item => item.key === 'CUSTOM_LIBRARIES')
+  if (!field) return
+  try {
+    const data = await api.settings()
+    const value = normalise(field, data[field.key])
+    values.value = { ...values.value, CUSTOM_LIBRARIES: value }
+    saved.value = { ...saved.value, CUSTOM_LIBRARIES: JSON.parse(JSON.stringify(value)) }
+  } catch {
+    /* 读取失败就保持现状，导入结果仍由子组件的提示条展示 */
+  }
+}
+
 async function focusField() {
   if (!props.focusKey || loading.value) return
   if (ADVANCED_KEYS.has(props.focusKey)) showAdvanced.value = true
@@ -157,7 +172,7 @@ onMounted(() => { loadCatalog(); load() })
             <small v-if="field.help">{{ field.help }}</small>
           </div>
           <div class="setting-control">
-            <CustomLibrariesEditor v-if="field.key === 'CUSTOM_LIBRARIES'" v-model="values[field.key]" />
+            <CustomLibrariesEditor v-if="field.key === 'CUSTOM_LIBRARIES'" v-model="values[field.key]" @refresh="reloadLibraries" />
             <ClientProfilesEditor v-else-if="field.key === 'EMBY_CLIENT_PROFILES'" v-model="values[field.key]" />
             <OrderList v-else-if="field.type === 'order'" :model-value="values[field.key] || ''"
                        :catalog="catalog" @update:model-value="values[field.key] = $event" />

@@ -27,6 +27,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from .. import runtime
+from ... import library_paths
 from ..mapping.scene import format_jellyfin_item
 from ..runtime import stash_query
 from .panels import scene_filter_clause_for_parent
@@ -280,7 +281,8 @@ async def _paged_scenes(clause: Optional[str], clause_vars: Optional[Dict[str, A
     filter_arg = clause or ""
     page = (start_index // limit) + 1
     edge_vars = {k: v for k, v in (clause_vars or {}).items() if "$%s" % k in filter_arg}
-    edge_decl = ", ".join("$%s: [ID!]" % k for k in sorted(edge_vars))
+    # 变量类型按 `library_paths.VAR_TYPES` 取：标签库是 [ID!]，按路径圈的自定义库是 String
+    edge_decl = library_paths.var_decls(edge_vars)
     count_decl = "query CountPaged(%s)" % edge_decl if edge_decl else "query CountPaged"
     page_decl = ", ".join([x for x in (
         edge_decl,

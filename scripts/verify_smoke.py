@@ -214,10 +214,14 @@ def main() -> int:
             # 流是 GB 级：用 Range 只取前 1KB，且不读 body（否则 httpx 会下载整部片）
             with c.stream("GET", f"{base}/emby/Videos/{sid}/stream",
                           headers={**headers, "Range": "bytes=0-1023"}) as st:
-                check("stream 支持 Range（200/206，代理透传）",
+                check("stream 支持 Range（200/206）或 302 直链透传",
                       st.status_code in {200, 206, 302},
                       f"{st.status_code} {st.headers.get('content-type')}")
-                check("stream 是视频类型",
+                loc = st.headers.get("location") or ""
+                check("stream 302 时 Location 是绝对直链",
+                      st.status_code != 302 or loc.startswith(("http://", "https://")),
+                      loc[:110])
+                check("stream 是视频类型或直链",
                       st.status_code == 302
                       or (st.headers.get("content-type") or "").startswith("video/"),
                       st.headers.get("content-type"))
@@ -250,6 +254,22 @@ def main() -> int:
     check("admin 状态可读", status.status_code == 200, str(status.status_code))
     check("admin 看到 Stash 已连接", bool((sj.get("stash") or {}).get("connected")),
           str(sj.get("stash"))[:120])
+
+    sl = c.get(f"{admin_base}/admin/api/stream-link", headers=headers)
+    slj = sl.json() if sl.status_code == 200 else {}
+    check("直链加速状态可读（模式 + 缓存）",
+          sl.status_code == 200 and slj.get("mode") in {"redirect", "alist", "cd2", "proxy"}
+          and isinstance(slj.get("cache", {}).get("entries"), int),
+          str(slj)[:130])
+    sid = locals().get("sid") or ""
+    if sid:
+        slt = c.get(f"{admin_base}/admin/api/stream-link/test?scene={sid.split('-', 1)[-1]}",
+                    headers=headers)
+        stj = slt.json() if slt.status_code == 200 else {}
+        check("直链试算回场景路径（不抛 500）",
+              slt.status_code == 200 and bool(stj.get("path")), str(stj)[:130])
+    else:
+        check("直链试算回场景路径（不抛 500）", False, "没有场景 id（缺 token 或库为空）")
 
     print(f"\n== {CHECKS - len(FAILS)}/{CHECKS} 通过")
     if FAILS:

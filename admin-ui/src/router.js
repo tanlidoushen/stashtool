@@ -15,6 +15,7 @@ const COMPONENTS = {
   dashboard: Dashboard,
   gateway: page(() => import('./pages/Gateway.vue')),
   diagnostics: page(() => import('./pages/Diagnostics.vue')),
+  'stream-link': page(() => import('./pages/StreamLink.vue')),
   settings: page(() => import('./pages/Settings.vue')),
   logs: page(() => import('./pages/Logs.vue')),
 }

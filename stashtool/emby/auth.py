@@ -17,6 +17,8 @@ PUBLIC_PATHS = (
     "/Images/",
     "/web/",
     "/web",
+    # 直链加速：Alist 不支持 302 时由本服务代取，<video> 不带 token
+    "/alist-d/",
     "/favicon.ico",
     # 登录页在拿到 token 之前就会请求这些（上游 sjp 实测均无 token 可访问）
     "/Branding/",

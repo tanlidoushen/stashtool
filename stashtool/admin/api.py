@@ -9,17 +9,57 @@ import json
 import logging
 import os
 import time
+from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from .. import __version__
+from .. import library_filters, library_paths
 from ..emby.auth import check_admin
 from ..emby import bridge_store, custom_store
-from ..emby.router import _IMAGE_CACHE, libraries
-from ..settings import GROUPS, Settings
+from ..emby.router import _IMAGE_CACHE, _filter_resolver, libraries
+from ..settings import GROUPS, Settings, _validate_custom_libraries as _VALIDATE_LIBRARIES
 
 log = logging.getLogger("stashtool.admin")
+
+
+async def _saved_filter_count(stash, mode: str, filter_dict: Dict[str, Any],
+                              samples: int = 0) -> Dict[str, Any]:
+    """自定义库筛选条件 → 实时命中数（+样例名）。同时充当「条件是否被 Stash 接受」的闸门。
+
+    翻译由 `library_filters.to_graphql` 做，**必须带解析回调**：老配置和手填的标签/演员
+    只有名字没有 id，不解析就会被翻成 `tags: {value: []}`，而 Stash 对空 id 列表等于
+    「不过滤」——试算会显示整个库的条数（曾经踩过：命中数永远是 28109）。
+    """
+    spec = library_filters.MODES[mode]
+    try:
+        translated = await library_filters.to_graphql(
+            filter_dict, mode, _filter_resolver(stash))
+    except ValueError as exc:
+        return {"count": None, "samples": [], "translated": {}, "error": str(exc)}
+    size = max(1, int(samples or 1))
+    # Scene 没有 name 字段（用 title），其余实体都是 name
+    name_field = "title" if mode == "scenes" else "name"
+    args = "filter: {per_page: %d}" % size
+    decl = ""
+    variables: Dict[str, Any] = {}
+    if translated:
+        args = f"{spec['filter_arg']}: $flt, " + args
+        decl = f"($flt: {spec['filter_var']})"
+        variables["flt"] = translated
+    try:
+        data = await stash.query(
+            f"query{decl} {{ {spec['finder']}({args}) {{ count "
+            f"{spec['plural']} {{ id {name_field} }} }} }}", variables)
+    except Exception as exc:  # noqa: BLE001 —— 条件不合法时把 Stash 的原话带回去
+        return {"count": None, "samples": [], "translated": translated, "error": str(exc)}
+    payload = (data or {}).get(spec["finder"]) or {}
+    return {"count": int(payload.get("count") or 0),
+            "samples": [row.get(name_field) or str(row.get("id"))
+                        for row in payload.get(spec["plural"]) or []],
+            "translated": translated,
+            "error": ""}
 
 # 功能清单 = 核心对「这个工具能做什么」的唯一声明。
 # 与前端的关系走契约：status=ready 的项必须给出 `route`（前端 routes.meta.js 里的路由 name），
@@ -27,6 +67,7 @@ log = logging.getLogger("stashtool.admin")
 FEATURES = [
     {"id": "emby-gateway", "name": "Emby 网关", "status": "ready", "route": "gateway"},
     {"id": "diagnostics", "name": "诊断", "status": "ready", "route": "diagnostics"},
+    {"id": "stream-link", "name": "直链加速", "status": "ready", "route": "stream-link"},
 ]
 
 
@@ -74,7 +115,10 @@ def build_admin_router() -> APIRouter:
     async def get_settings(request: Request):
         settings = _guard(request)
         reveal = request.query_params.get("reveal") in {"1", "true"}
-        return settings.as_dict(include_secrets=reveal)
+        data = settings.as_dict(include_secrets=reveal)
+        # 被环境变量覆盖的键：前端可据此把字段标成只读，避免「改了不生效」
+        data["locked_by_env"] = settings.env_locked_keys()
+        return data
 
     @router.patch("/settings")
     async def patch_settings(request: Request):
@@ -85,6 +129,15 @@ def build_admin_router() -> APIRouter:
             raise HTTPException(status_code=400, detail="expect json object")
         if not isinstance(patch, dict):
             raise HTTPException(status_code=400, detail="expect json object")
+        locked = settings.env_locked_keys(patch.keys())
+        if locked:
+            # 不写盘：避免留下「已保存但永远读不到」的配置值
+            raise HTTPException(
+                status_code=409,
+                detail=("以下配置由环境变量提供，优先级高于 config.json，"
+                        "在管理界面修改不会生效：%s。请在 compose / .env 中修改，"
+                        "或移除对应环境变量后再用管理界面配置。" % "、".join(locked)),
+            )
         try:
             touched = settings.update(patch)
         except ValueError as exc:
@@ -307,6 +360,11 @@ def build_admin_router() -> APIRouter:
                       {k: v for k, v in body.items() if k != "bridges"})
         if not isinstance(patch_data, dict):
             raise HTTPException(status_code=400, detail="expect json object")
+        locked = settings.env_locked_keys(patch_data.keys())
+        if locked:
+            # 恢复文件里若带了被环境变量覆盖的键，跳过而不是静默写入无效值
+            patch_data = {k: v for k, v in patch_data.items() if k not in locked}
+            log.info("admin config restore skipped env-locked keys: %s", locked)
         try:
             touched = settings.update(patch_data)
         except ValueError as exc:
@@ -318,6 +376,7 @@ def build_admin_router() -> APIRouter:
                  len(touched), len(saved_bridges) if saved_bridges is not None else "unchanged",
                  restart)
         result = {"ok": True, "restored": len(touched), "restart_required": restart,
+                  "skipped_env_locked": locked,
                   "settings": settings.as_dict(include_secrets=False)}
         if saved_bridges is not None:
             result["bridges_restored"] = len(saved_bridges)
@@ -355,7 +414,7 @@ def build_admin_router() -> APIRouter:
         for lib in settings.get("CUSTOM_LIBRARIES") or []:
             if isinstance(lib, dict) and lib.get("id"):
                 catalog.append({"id": lib["id"], "name": lib.get("name") or lib["id"],
-                                "kind": "custom"})
+                                "kind": "custom", "mode": library_filters.mode_of(lib)})
         order = settings.get("LIBRARY_ORDER") or []
         return {"items": catalog, "order": order}
 
@@ -379,6 +438,286 @@ def build_admin_router() -> APIRouter:
         ]
         return {"items": items, "total": len(items)}
 
+    @router.get("/library-paths/suggest")
+    async def library_path_suggest(request: Request, q: str = "", limit: int = 30):
+        """路径联想（自定义库「按文件路径」用）：返回已输入目录的直接子目录。
+
+        目录从 **Stash 场景的 `files[].path`** 反推（`scene_filter.path INCLUDES`
+        由 Stash 侧过滤，不在本地扫全库）：`findFolders` 里存的是文件夹表，
+        旧挂载点（`/netdisk/CloudDrive/p115dav/…`）的残留条目会让联想给出
+        根本没有影片的路径，所以以场景路径为准。
+        """
+        _guard(request)
+        stash = request.app.state.stash
+        from ..emby.util import folder_tree
+
+        try:
+            size = max(1, min(100, int(limit)))
+        except (TypeError, ValueError):
+            size = 30
+        prefix = (q or "").strip()
+        if not prefix.startswith("/") or len(prefix) < 2:
+            # 没输入到绝对路径就先不联想：空库全量目录既慢又没法挑
+            return {"items": [], "total": 0, "prefix": prefix}
+        prefix = prefix.rstrip("/")
+        try:
+            rows = await folder_tree.scan(stash, f"admin:suggest:{prefix}", path_prefix=prefix)
+        except Exception as exc:  # noqa: BLE001 —— 联想失败不该让表单报错
+            log.debug("path suggest scan failed: %s", exc)
+            return {"items": [], "total": 0, "prefix": prefix}
+        rows = [(sid, path) for sid, path in rows
+                if path == prefix or path.startswith(prefix + "/")]
+        counts: dict = {}
+        seen: dict = {}   # 同一场景多文件只算一部
+        for sid, path in rows:
+            rel = path[len(prefix):].lstrip("/")
+            head, sep, _tail = rel.partition("/")
+            target = prefix + "/" + head if sep else prefix
+            bucket = seen.setdefault(target, set())
+            if sid in bucket:
+                continue
+            bucket.add(sid)
+            counts[target] = counts.get(target, 0) + 1
+        items = [{"path": path, "count": count} for path, count in counts.items()]
+        items.sort(key=lambda item: item["path"])
+        return {"items": items[:size], "total": len(items), "prefix": prefix}
+
+    @router.get("/library-path/preview")
+    async def library_path_preview(request: Request, paths: str = ""):
+        """按文件路径圈库前的试算：命中多少部影片 + 一条示例路径。"""
+        _guard(request)
+        stash = request.app.state.stash
+        try:
+            criterion = library_paths.criterion(paths)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not criterion:
+            return {"count": 0, "sample": "", "regex": ""}
+        pattern = criterion["path"]["value"]
+        query = ("query($pathre: String!) { findScenes("
+                 "scene_filter: {path: {value: $pathre, modifier: MATCHES_REGEX}},"
+                 ' filter: {per_page: 1, sort: "created_at", direction: DESC})'
+                 " { count scenes { id files { path } } } }")
+        try:
+            data = await stash.query(query, {"pathre": pattern})
+        except Exception as exc:  # noqa: BLE001 —— 试算失败要能读出原因
+            raise HTTPException(status_code=502, detail=f"Stash 查询失败：{exc}") from exc
+        payload = data.get("findScenes") or {}
+        sample = ""
+        for scene in payload.get("scenes") or []:
+            for f in scene.get("files") or []:
+                sample = str(f.get("path") or "")
+                if sample:
+                    break
+            if sample:
+                break
+        return {"count": int(payload.get("count") or 0), "sample": sample,
+                "regex": pattern}
+
+    @router.get("/saved-filters")
+    async def saved_filters(request: Request, counts: str = ""):
+        """Stash 的「已保存筛选器」清单（自定义库一键导入的数据源）。
+
+        每个条目带上我们这边的映射：`library_mode` 为 None 表示这种 FilterMode
+        没有对应的 Emby 库形态（图片/图库/标记/标签），导入时会被跳过；
+        `imported` 列出已经由它生成的媒体库，`count` 是实时命中数（同时充当
+        条件校验：翻译不过去或被 Stash 拒绝时给 `error`，而不是静默导入一个空库）。
+        """
+        settings = _guard(request)
+        stash = request.app.state.stash
+        want_counts = str(counts).lower() in {"1", "true", "yes"}
+        try:
+            data = await stash.query(
+                "{ findSavedFilters { id name mode find_filter { q page per_page sort direction }"
+                " object_filter ui_options } }")
+        except Exception as exc:  # noqa: BLE001 —— 连不上 Stash 也要给出可读原因
+            raise HTTPException(status_code=502, detail=f"读取 Stash 已保存筛选器失败：{exc}") from exc
+        existing: dict = {}
+        for lib in settings.get("CUSTOM_LIBRARIES") or []:
+            if isinstance(lib, dict) and lib.get("source"):
+                existing.setdefault(str(lib["source"]), []).append(
+                    {"id": lib.get("id"), "name": lib.get("name")})
+        rows = []
+        for raw in (data.get("findSavedFilters") or []):
+            stash_mode = str(raw.get("mode") or "").upper()
+            mode = library_filters.STASH_MODE_TO_MODE.get(stash_mode)
+            find = raw.get("find_filter") or {}
+            try:
+                library_filter = library_filters.normalise(raw.get("object_filter") or {})
+            except ValueError as exc:
+                library_filter = {}
+                rows.append({"id": raw.get("id"), "name": raw.get("name"),
+                             "mode": stash_mode, "library_mode": mode,
+                             "supported": False, "reason": str(exc),
+                             "filter": {}, "find": {}, "summary": [],
+                             "imported": existing.get(str(raw.get("id")), []),
+                             "sort_only": False, "count": None})
+                continue
+            entry = {
+                "id": raw.get("id"),
+                "name": raw.get("name"),
+                "mode": stash_mode,
+                "library_mode": mode,
+                "supported": bool(mode),
+                "reason": "" if mode else f"{stash_mode} 筛选器没有对应的 Emby 媒体库形态",
+                "filter": library_filter,
+                "find": {k: v for k, v in
+                         (("sort", find.get("sort")), ("direction", find.get("direction")))
+                         if v},
+                "summary": library_filters.label_lines(library_filter, mode or "scenes"),
+                "sort_only": not library_filter,
+                "imported": existing.get(str(raw.get("id")), []),
+                "count": None,
+            }
+            if want_counts and mode:
+                entry.update(await _saved_filter_count(stash, mode, library_filter))
+            rows.append(entry)
+        return {"items": rows, "total": len(rows),
+                "supported_modes": list(library_filters.MODES)}
+
+    @router.post("/saved-filters/import")
+    async def saved_filters_import(request: Request):
+        """把已保存筛选器一键加成自定义媒体库（body: {"ids": [...]} / {"all": true}）。
+
+        - 同一条筛选器重复导入会跳过（配置里记了 `source`）；
+        - 重名自动加 `(2)`、`(3)`（名称唯一由 settings 校验兜底）；
+        - 先用实时计数验证筛选条件，Stash 拒绝的一律不落配置，并在 `skipped` 里给原因。
+        """
+        settings = _guard(request)
+        stash = request.app.state.stash
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        ids = [str(i) for i in (body.get("ids") or [])]
+        import_all = bool(body.get("all"))
+        try:
+            data = await stash.query(
+                "{ findSavedFilters { id name mode find_filter { sort direction } object_filter } }")
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"读取 Stash 已保存筛选器失败：{exc}") from exc
+        current = [dict(lib) for lib in (settings.get("CUSTOM_LIBRARIES") or [])
+                   if isinstance(lib, dict)]
+        used_ids = {str(lib.get("id") or "") for lib in current}
+        used_names = {str(lib.get("name") or "").casefold() for lib in current}
+        sources = {str(lib.get("source") or "") for lib in current if lib.get("source")}
+        created, skipped = [], []
+        for raw in (data.get("findSavedFilters") or []):
+            if not import_all and str(raw.get("id")) not in ids:
+                continue
+            name = str(raw.get("name") or "").strip() or f"筛选器 {raw.get('id')}"
+            stash_mode = str(raw.get("mode") or "").upper()
+            mode = library_filters.STASH_MODE_TO_MODE.get(stash_mode)
+            if not mode:
+                skipped.append({"id": raw.get("id"), "name": name,
+                                "reason": f"{stash_mode} 筛选器没有对应的媒体库形态"})
+                continue
+            if str(raw.get("id")) in sources:
+                skipped.append({"id": raw.get("id"), "name": name, "reason": "已导入过"})
+                continue
+            try:
+                library_filter = library_filters.normalise(raw.get("object_filter") or {})
+            except ValueError as exc:
+                skipped.append({"id": raw.get("id"), "name": name, "reason": str(exc)})
+                continue
+            probe = await _saved_filter_count(stash, mode, library_filter)
+            if probe.get("error"):
+                skipped.append({"id": raw.get("id"), "name": name,
+                                "reason": f"Stash 不接受该条件：{probe['error']}"})
+                continue
+            find = {k: v for k, v in
+                    (("sort", (raw.get("find_filter") or {}).get("sort")),
+                     ("direction", (raw.get("find_filter") or {}).get("direction")))
+                    if v}
+            library = {"id": "clib-tmp", "name": name, "mode": mode,
+                       "filter": library_filter, "source": str(raw.get("id"))}
+            if find:
+                library["find"] = find
+            final_name, seq = name, 2
+            while final_name.casefold() in used_names:
+                final_name = f"{name} ({seq})"
+                seq += 1
+            library["name"] = final_name
+            try:
+                validated = _VALIDATE_LIBRARIES([library])[0]
+            except ValueError as exc:
+                skipped.append({"id": raw.get("id"), "name": name, "reason": str(exc)})
+                continue
+            index = 1
+            while f"clib-{index}" in used_ids:
+                index += 1
+            validated["id"] = f"clib-{index}"
+            used_ids.add(validated["id"])
+            current.append(validated)
+            used_names.add(final_name.casefold())
+            sources.add(str(raw.get("id")))
+            created.append({"id": validated["id"], "name": final_name, "mode": mode,
+                            "count": probe.get("count"), "saved_filter": str(raw.get("id"))})
+        if created:
+            try:
+                settings.update({"CUSTOM_LIBRARIES": current})
+            except ValueError as exc:  # noqa: BLE001 —— 校验失败要能回显
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        log.info("admin audit: saved-filter import created=%d skipped=%d",
+                 len(created), len(skipped))
+        return {"created": created, "skipped": skipped,
+                "libraries": settings.get("CUSTOM_LIBRARIES") or []}
+
+    @router.post("/library-filter/preview")
+    async def library_filter_preview(request: Request):
+        """筛选条件试算（自定义库编辑器用）：返回命中数 + 3 条样例 + 翻译后的条件。"""
+        _guard(request)
+        stash = request.app.state.stash
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        mode = str(body.get("mode") or "scenes").lower()
+        if mode not in library_filters.MODES:
+            raise HTTPException(status_code=400, detail=f"未知库类型：{mode}")
+        try:
+            library_filter = library_filters.normalise(body.get("filter") or {})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result = await _saved_filter_count(stash, mode, library_filter, samples=3)
+        result.update({"mode": mode,
+                       "summary": library_filters.label_lines(library_filter, mode)})
+        return result
+
+    @router.get("/lookup")
+    async def lookup(request: Request, kind: str = "tag", q: str = "", limit: int = 20):
+        """条件编辑器里的实体联想：标签/演员/工作室/合集（按名字模糊搜）。"""
+        _guard(request)
+        stash = request.app.state.stash
+        spec = {
+            "tag": ("findTags", "tags", "tag_filter", "scene_count"),
+            "performer": ("findPerformers", "performers", "performer_filter", "scene_count"),
+            "studio": ("findStudios", "studios", "studio_filter", "scene_count"),
+            "movie": ("findMovies", "movies", "movie_filter", "scene_count"),
+            "group": ("findGroups", "groups", "group_filter", "scene_count"),
+        }.get(kind)
+        if not spec:
+            raise HTTPException(status_code=400, detail=f"未知实体类型：{kind}")
+        finder, plural, _arg, count_field = spec
+        try:
+            size = max(1, min(50, int(limit)))
+        except (TypeError, ValueError):
+            size = 20
+        sort = {"tag": "scenes_count", "performer": "scenes_count",
+                "studio": "scenes_count", "movie": "name", "group": "name"}.get(kind, "name")
+        try:
+            data = await stash.query(
+                f"query($f: FindFilterType) {{ {finder}(filter: $f) {{ {plural} "
+                f"{{ id name {count_field} }} }} }}",
+                {"f": {"q": q, "per_page": size, "sort": sort, "direction": "DESC"}})
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"Stash 查询失败：{exc}") from exc
+        items = [{"id": str(row.get("id")), "name": row.get("name") or "",
+                  "count": int(row.get(count_field) or 0)}
+                 for row in ((data or {}).get(finder) or {}).get(plural) or []]
+        return {"items": items, "total": len(items)}
+
+
     @router.get("/public-ban")
     async def public_ban(request: Request):
         """公共模式屏蔽标签的实时状态（标签 → 影片数、未找到的标签名）。"""
@@ -399,6 +738,73 @@ def build_admin_router() -> APIRouter:
                 "missing": state["missing"],
                 "scene_count": state["scene_count"],
                 "resolved_at": state["resolved_at"]}
+
+    @router.get("/stream-link")
+    async def stream_link_state(request: Request):
+        """直链加速：当前模式、缓存条目数、配置是否齐全（不含密钥明文）。"""
+        settings = _guard(request)
+        from ..emby import stream_link
+        mode = stream_link.mode_of(settings)
+        rules = settings.get("STREAM_PATH_MAP") or []
+        return {
+            "mode": mode,
+            "modes": [{"value": m, "label": stream_link.MODE_LABELS[m]}
+                      for m in stream_link.MODES],
+            "cache": stream_link.cache_stats(),
+            "configured": {
+                "alist_url": bool(str(settings.get("ALIST_URL") or "").strip()),
+                "alist_token": bool(str(settings.get("ALIST_TOKEN") or "").strip()),
+                "cd2_url": str(settings.get("CD2_URL") or "").strip(),
+            },
+            "rules": len(rules) if isinstance(rules, list) else 0,
+        }
+
+    @router.get("/stream-link/test")
+    async def stream_link_test(request: Request, scene: str = "", path: str = ""):
+        """试算一条直链：给 scene id 或文件路径，返回映射结果与最终地址。"""
+        settings = _guard(request)
+        from ..emby import stream_link
+        stash = request.app.state.stash
+        mode = stream_link.mode_of(settings)
+        if not scene and not path:
+            raise HTTPException(status_code=400, detail="需要 scene 或 path 参数")
+        if not path:
+            raw = scene.split("-", 1)[1] if scene.startswith("scene-") else scene
+            files = await stream_link.fetch_scene_files(stash, raw)
+            if len(files) != 1:
+                return {"ok": False, "mode": mode,
+                        "reason": f"这个条目有 {len(files)} 个文件，直链只处理单文件"}
+            path = str(files[0]["path"])
+        mapped = stream_link.map_path(path, stream_link.rules_of(settings), mode) \
+            if mode in ("alist", "cd2") else None
+        info = {"ok": False, "mode": mode, "path": path, "mapped": mapped or "",
+                "rules": stream_link.rules_of(settings)}
+        if mode not in ("alist", "cd2"):
+            info["reason"] = "当前模式不用自己算直链"
+            return info
+        if mode == "cd2":
+            base = str(settings.get("CD2_URL") or "").strip()
+            if not mapped:
+                info["reason"] = "没有匹配的路径映射规则"
+            elif not base:
+                info["reason"] = "还没配 CloudDrive2 地址"
+            else:
+                info.update(ok=True, url=stream_link.build_cd2_url(base, mapped))
+            return info
+        url, detail = (await stream_link.alist_direct(settings, request, mapped)) if mapped \
+            else ("", {"reason": "没有匹配的路径映射规则"})
+        info.update(detail)
+        info["ok"] = bool(url)
+        return info
+
+    @router.post("/stream-link/clear-cache")
+    async def stream_link_clear_cache(request: Request):
+        """清空 Alist 直链缓存（换盘/改映射后想立刻生效时用）。"""
+        _guard(request)
+        from ..emby import stream_link
+        removed = stream_link.clear_cache()
+        log.info("admin audit: 清空直链缓存 %s 条", removed)
+        return {"removed": removed, "cache": stream_link.cache_stats()}
 
     @router.post("/diagnostics/run")
     async def diagnostics_run(request: Request):

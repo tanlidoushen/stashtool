@@ -32,7 +32,16 @@ export const api = {
   logs: (lines = 300) => request(`/logs?lines=${lines}`),
   libraries: (all = false) => request(all ? '/libraries?all=1' : '/libraries'),
   libraryCatalog: () => request('/library-catalog'),
+  libraryPathSuggest: (q = '', limit = 30) => request(`/library-paths/suggest?q=${encodeURIComponent(q)}&limit=${limit}`),
+  libraryPathPreview: (paths = '') => request(`/library-path/preview?paths=${encodeURIComponent(paths)}`),
   tags: (q = '', limit = 20) => request(`/tags?q=${encodeURIComponent(q)}&limit=${limit}`),
+  lookup: (kind = 'tag', q = '', limit = 20) =>
+    request(`/lookup?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}&limit=${limit}`),
+  savedFilters: (counts = true) => request(`/saved-filters${counts ? '?counts=1' : ''}`),
+  importSavedFilters: (body) =>
+    request('/saved-filters/import', { method: 'POST', body: JSON.stringify(body) }),
+  previewLibraryFilter: (body) =>
+    request('/library-filter/preview', { method: 'POST', body: JSON.stringify(body) }),
   publicBan: (refresh = false) => request(refresh ? '/public-ban?refresh=1' : '/public-ban'),
   scripts: () => request('/scripts'),
   saveScripts: (body) => request('/scripts', { method: 'PUT', body: JSON.stringify(body) }),
@@ -44,4 +53,10 @@ export const api = {
     request('/covers/generate', { method: 'POST', body: JSON.stringify(id ? { id } : {}) }),
   backupUrl: () => '/admin/api/backup',
   restore: (body) => request('/restore', { method: 'POST', body: JSON.stringify(body) }),
+  streamLink: () => request('/stream-link'),
+  streamLinkTest: (params) => {
+    const qs = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v))
+    return request(`/stream-link/test?${qs.toString()}`)
+  },
+  clearStreamCache: () => request('/stream-link/clear-cache', { method: 'POST' }),
 }

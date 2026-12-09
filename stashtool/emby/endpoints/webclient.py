@@ -45,6 +45,18 @@ _ASSET_PATCHES = {
     ],
 }
 
+# 与品牌无关、纯行为修补（按字节替换，同样不落盘改文件）。命中即回 no-cache。
+_RAW_PATCHES = {
+    # 302 直通网盘直链时，播放器对「非远端」MediaSource 会给 <video> 设
+    # crossOrigin="anonymous"，视频请求变成 CORS 请求；网盘直链不回
+    # Access-Control-Allow-Origin 就整段播不了（网页端表现为一直转圈/没有兼容的流）。
+    # 改成永远 null = 普通媒体请求，跨域 302 能播。同一处补丁见 MediaWarp
+    # （internal/handler/emby.go 的 ModifyBaseHtmlPlayer）。
+    "modules/htmlvideoplayer/basehtmlplayer.js": [
+        (b'mediaSource.IsRemote&&"DirectPlay"===playMethod?null:"anonymous"', b"null"),
+    ],
+}
+
 # 静态资源的 Content-Type（mimetypes 对 .mjs/.webmanifest 可能给错）
 _CTYPE = {
     ".js": "text/javascript; charset=utf-8",
@@ -292,9 +304,13 @@ async def web_asset(asset: str, request: Request):
             body = text.encode("utf-8")
         except UnicodeDecodeError:
             pass
+    raw = _RAW_PATCHES.get(asset.replace("\\", "/"))
+    if raw:
+        for old, new in raw:
+            body = body.replace(old, new)
     ctype = _CTYPE.get(local.suffix.lower()) or mimetypes.guess_type(local.name)[0] \
         or "application/octet-stream"
-    cache = "no-cache" if patches else "public, max-age=86400"
+    cache = "no-cache" if (patches or raw) else "public, max-age=86400"
     return Response(content=body, media_type=ctype,
                     headers={"Cache-Control": cache})
 
