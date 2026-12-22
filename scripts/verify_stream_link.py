@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from stashtool.emby import stream_link  # noqa: E402
 from stashtool.settings import Settings, _validate_stream_path_map  # noqa: E402
+from verify_harness import FakeSettings  # noqa: E402
 
 FAILS: list[str] = []
 CHECKS = 0
@@ -37,14 +38,6 @@ class FakeRequest:
         self.url = type("U", (), {"scheme": scheme})()
         self.headers = headers or {}
         self.base_url = base
-
-
-class FakeSettings:
-    def __init__(self, **kw):
-        self._d = kw
-
-    def get(self, key):
-        return self._d.get(key)
 
 
 # ---------------------------------------------------------------- 1. 路径映射
@@ -124,6 +117,103 @@ check("反代后的 X-Forwarded-Proto 生效",
 check("Forwarded 带逗号只取第一段",
       stream_link.page_scheme(FakeRequest("http", {"x-forwarded-proto": "https, http"}))
       == "https")
+check("非 http(s) 协议按 http 处理",
+      stream_link.page_scheme(FakeRequest("ftp")) == "http")
+
+# ---------------------------------------------------------------- 5b. 基址选择
+S = FakeSettings(CD2_URL="https://cd2.example.com:8081",
+                 CD2_URL_HTTP="http://sjp.local:19798")
+bases = stream_link.cd2_bases(S)
+check("两条基址都列出（主地址在前）",
+      [b["url"] for b in bases] == ["https://cd2.example.com:8081", "http://sjp.local:19798"],
+      str(bases))
+check("基址各自带 scheme", [b["scheme"] for b in bases] == ["https", "http"])
+check("重复地址只留一条",
+      len(stream_link.cd2_bases(FakeSettings(
+          CD2_URL="http://cd2.local:19798/", CD2_URL_HTTP="http://cd2.local:19798"))) == 1)
+base, info = stream_link.choose_base(S, "http")
+check("http 访问挑 http 基址",
+      (base or {}).get("url") == "http://sjp.local:19798"
+      and info["scheme_match"] is True, str(info))
+base, info = stream_link.choose_base(S, "https")
+check("https 访问挑 https 基址",
+      (base or {}).get("url") == "https://cd2.example.com:8081"
+      and info["scheme_match"] is True, str(info))
+base, info = stream_link.choose_base(FakeSettings(CD2_URL="https://cdn.example.com:8081"), "http")
+check("只有 https 基址时 http 访问退回它（升级不算混合内容）",
+      (base or {}).get("url") == "https://cdn.example.com:8081" and info["scheme_match"] is False
+      and "改用 https" in info["reason"], str(info))
+base, info = stream_link.choose_base(FakeSettings(), "https")
+check("没配基址返回 None + 原因", base is None and "还没配" in info["reason"])
+targets = stream_link.cd2_targets(S, "/115/a.mp4")
+check("两种协议各自按自己的基址拼直链",
+      targets["http"]["url"] == "http://sjp.local:19798/static/http/sjp.local:19798"
+                                 "/False/%2F115%2Fa.mp4"
+      and targets["https"]["url"] == "https://cd2.example.com:8081/static/http"
+                                     "/cd2.example.com:8081/False/%2F115%2Fa.mp4",
+      str(targets.get("http", {}).get("url")))
+
+# ---------------------------------------------------------------- 5c. 混合内容策略
+check("默认策略 = 照样给直链", stream_link.mixed_policy(FakeSettings()) == "direct")
+check("策略可切回落转发",
+      not stream_link.allow_mixed(FakeSettings(STREAM_MIXED_CONTENT="proxy")))
+check("非法策略回落 direct",
+      stream_link.mixed_policy(FakeSettings(STREAM_MIXED_CONTENT="nope")) == "direct")
+check("https 页面 + http 直链：direct 仍 302",
+      stream_link.should_redirect(FakeRequest("https"),
+                                  FakeSettings(STREAM_MIXED_CONTENT="direct"), "http://cdn/a.mp4"))
+check("https 页面 + http 直链：proxy 回落",
+      not stream_link.should_redirect(FakeRequest("https"),
+                                      FakeSettings(STREAM_MIXED_CONTENT="proxy"), "http://cdn/a.mp4"))
+check("https 页面 + https 直链照旧 302",
+      stream_link.should_redirect(FakeRequest("https"), FakeSettings(), "https://cdn/a.mp4"))
+check("http 页面 + http 直链照旧 302",
+      stream_link.should_redirect(FakeRequest("http"), FakeSettings(), "http://cdn/a.mp4"))
+check("空直链不给 302", not stream_link.should_redirect(FakeRequest("http"), FakeSettings(), ""))
+
+# ---------------------------------------------------------------- 5d. 动态主机（同机部署）
+DYN = FakeSettings(CD2_URL="https://cd2.example.com:8081", CD2_URL_HTTP="http://{host}:19798")
+check("Host 头里的端口被剥掉",
+      stream_link.request_host(FakeRequest("http", {"host": "sjp.local:18098"})) == "sjp.local")
+check("IPv6 Host 保留方括号",
+      stream_link.request_host(FakeRequest("http", {"host": "[fe80::1]:18098"})) == "[fe80::1]")
+check("X-Forwarded-Host 优先于 Host",
+      stream_link.request_host(FakeRequest("http", {"host": "127.0.0.1:18098",
+                                                    "x-forwarded-host": "nas.lan:18098"})) == "nas.lan")
+check("没有 Host 头时取 base_url",
+      stream_link.request_host(type("R", (), {"headers": {}, "base_url": "http://10.0.0.5:18098/"})())
+      == "10.0.0.5")
+check("没有 request 时主机为空", stream_link.request_host(None) == "")
+check("只填端口展开成 http://<请求主机>:<端口>",
+      stream_link.expand_base("19798", "sjp.local") == "http://sjp.local:19798")
+check("带冒号的端口写法也认",
+      stream_link.expand_base(":19798", "nas.lan") == "http://nas.lan:19798")
+check("{host} 占位符按请求主机替换",
+      stream_link.expand_base("http://{host}:19798", "10.0.0.5") == "http://10.0.0.5:19798")
+check("完整地址不做替换",
+      stream_link.expand_base("http://cdn.local:19798", "10.0.0.5") == "http://cdn.local:19798")
+check("拿不到主机时动态基址视为不可用",
+      stream_link.expand_base("http://{host}:19798", "") == ""
+      and stream_link.expand_base("19798", "") == "")
+dyn_bases = stream_link.cd2_bases(DYN, FakeRequest("http", {"host": "sjp.local:18098"}))
+check("动态基址按请求主机展开",
+      [b["url"] for b in dyn_bases] == ["https://cd2.example.com:8081",
+                                        "http://sjp.local:19798"], str(dyn_bases))
+check("展开后的基址标记 dynamic + 保留模板",
+      dyn_bases[1]["dynamic"] is True and dyn_bases[1]["template"] == "http://{host}:19798")
+check("换个主机就是另一条直链",
+      stream_link.cd2_bases(DYN, FakeRequest("http", {"host": "nas.lan:18098"}))[1]["url"]
+      == "http://nas.lan:19798")
+check("拿不到主机时只剩静态那一条",
+      [b["key"] for b in stream_link.cd2_bases(DYN)] == ["CD2_URL"])
+base, info = stream_link.choose_base(DYN, "http", FakeRequest("http", {"host": "nas.lan:18098"}))
+check("动态基址参与协议选择",
+      (base or {}).get("url") == "http://nas.lan:19798" and info["scheme_match"] is True)
+dyn_targets = stream_link.cd2_targets(DYN, "/115/a.mp4",
+                                     FakeRequest("http", {"host": "10.0.0.5:18098"}))
+check("试算的 http 直链跟着主机走",
+      dyn_targets["http"]["url"] == "http://10.0.0.5:19798/static/http/10.0.0.5:19798/False/%2F115%2Fa.mp4",
+      str(dyn_targets.get("http", {}).get("url")))
 
 # ---------------------------------------------------------------- 6. 模式解析
 for raw, want in [("cd2", "cd2"), ("ALIST", "alist"), ("proxy", "proxy"),
@@ -150,6 +240,44 @@ for bad, label in [([{"local": "a", "cd2": ""}], "local 不以 / 开头"),
 check("写入口径接受 JSON 文本",
       _validate_stream_path_map('[{"local": "/a", "cd2": ""}]') == [{"local": "/a", "cd2": ""}])
 
+# -------- 7b. CD2 基址写入口径（协议/主机决定直链，漏了就拼出相对地址）
+from stashtool.settings import _validate_stream_base  # noqa: E402
+check("基址去尾斜杠",
+      _validate_stream_base("CD2_URL", "https://cd2.example.com:8081/")
+      == "https://cd2.example.com:8081")
+check("空基址允许（等于「没配」）", _validate_stream_base("CD2_URL_HTTP", "  ") == "")
+check("http 基址允许 http://",
+      _validate_stream_base("CD2_URL_HTTP", "http://sjp.local:19798")
+      == "http://sjp.local:19798")
+for bad, label in [("cd2.example.com:8081", "漏协议"),
+                   ("https:///x", "缺主机"),
+                   ("https://cd2.example.com/sub", "带路径"),
+                   ("https://cd2.example.com?x=1", "带查询串")]:
+    try:
+        _validate_stream_base("CD2_URL", bad)
+        check(f"基址拒绝：{label}", False, "没有抛错")
+    except ValueError:
+        check(f"基址拒绝：{label}", True)
+try:
+    _validate_stream_base("CD2_URL_HTTP", "https://cd2.example.com:8081")
+    check("http 栏拒绝 https 地址（该填到主地址）", False, "没有抛错")
+except ValueError:
+    check("http 栏拒绝 https 地址（该填到主地址）", True)
+check("局域网栏只填端口归一成 http://{host}:<端口>",
+      _validate_stream_base("CD2_URL_HTTP", "19798") == "http://{host}:19798")
+check("局域网栏认 :端口 写法",
+      _validate_stream_base("CD2_URL_HTTP", ":19798") == "http://{host}:19798")
+try:
+    _validate_stream_base("CD2_URL_HTTP", "70000")
+    check("端口越界被拒绝", False, "没有抛错")
+except ValueError:
+    check("端口越界被拒绝", True)
+check("{host} 占位符可以写进基址",
+      _validate_stream_base("CD2_URL_HTTP", "http://{host}:19798") == "http://{host}:19798"
+      and _validate_stream_base("CD2_URL", "https://{host}:8081") == "https://{host}:8081")
+
+
+
 # ---------------------------------------------------------------- 8. 配置默认值
 tmp = Path("/tmp/stashtool-verify-stream-link")
 tmp.mkdir(exist_ok=True)
@@ -158,6 +286,8 @@ store = Settings(str(tmp))
 check("默认模式是 redirect", store.get("STREAM_MODE") == "redirect")
 check("默认缓存 3600", store.get("STREAM_LINK_TTL") == 3600)
 check("默认没有映射规则", store.get("STREAM_PATH_MAP") == [])
+check("默认没有 http 基址", store.get("CD2_URL_HTTP") == "")
+check("默认混合内容策略 = direct", store.get("STREAM_MIXED_CONTENT") == "direct")
 store.update({"STREAM_PATH_MAP": [{"local": "/netdisk/CloudDrive", "cd2": ""}],
               "STREAM_MODE": "cd2"})
 check("保存后读回", store.get("STREAM_MODE") == "cd2"

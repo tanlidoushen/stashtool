@@ -1,7 +1,7 @@
 /*
  * 播放调度：谁该播、播哪种、什么时候收
  * ------------------------------------------------------------------------
- * 一次预览 = 悬停（鼠标）或手指落到（触屏）某张媒体库场景卡片：
+ * 一次预览 = 鼠标悬停（立刻起播）或触屏轻点（松手即起播）某张媒体库场景卡片：
  *   1. 卡片封面里解析出 scene-<id> 与接口前缀（绝对 URL，见 30-target.js）；
  *   2. 按配置挑预览源（mp4 / webp，auto 时 mp4 失败退 webp）；
  *   3. 单例覆盖层搬到这张卡上，出画面才淡入（没出画面前保留海报，不闪黑块）；
@@ -108,9 +108,8 @@ function begin(card, itemId, host, mode, cfg, base, audible) {
         settle(false);
         return;
     }
-    // 悬停：muted + playsinline，桌面/手机都能自动播；
-    // 触屏点一下：这是用户手势，带声音起播（预览片本身带 AAC 音轨）；
-    // 浏览器策略仍拦下的话就退回静音再播，画面不断。
+    // 悬停与触屏点按播放同一套：声音统一由 cfg.sound 决定（服务端 CARD_PREVIEW_SOUND 可覆盖）。
+    // 悬停不是用户手势，浏览器可能拦下有声音的自动播 → 拦下就退回静音，画面不断。
     function playMuted(mute) {
         layer.muted = mute;
         try {
@@ -140,7 +139,7 @@ function begin(card, itemId, host, mode, cfg, base, audible) {
     }, timeoutMs);
 }
 
-function start(card, itemId, fromTouch) {
+function start(card, itemId) {
     var cfg = config();
     if (!cfg.enabled) return false;
     if (!itemId || failedRecently(itemId)) return false;
@@ -148,8 +147,8 @@ function start(card, itemId, fromTouch) {
     if (!host) return false;
     ensureStyles();
     clearCurrent();
-    // 只有「点一下」这种用户手势才出声；鼠标悬停永远静音（自动播策略也不许出声）
-    var audible = !!fromTouch && cfg.soundOnTap;
+    // 鼠标悬停与触屏点按同一个声音开关（mp4 才有音轨；webp 无音频）
+    var audible = !!cfg.sound;
     begin(card, itemId, host, cfg.mode === "auto" ? "mp4" : cfg.mode, cfg, itemBase(card), audible);
     return true;
 }

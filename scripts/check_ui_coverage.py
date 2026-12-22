@@ -26,7 +26,7 @@ from stashtool.admin.api import FEATURES  # noqa: E402
 from stashtool.settings import FIELDS, GROUPS  # noqa: E402
 
 VALID_TYPES = {"text", "password", "url", "int", "float", "bool",
-               "select", "tags", "json", "order"}
+               "select", "tags", "json", "order", "textarea"}
 
 fails: list[str] = []
 

@@ -23,7 +23,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from fastapi import Request
 
-from .. import runtime
+from .. import entity_ids, runtime
 
 log = logging.getLogger("stashtool.emby.filters")
 
@@ -32,13 +32,18 @@ _ID_PREFIXES = ("genre-", "tagitem-", "tag-")
 
 
 def _multi(request: Request, *keys: str) -> List[str]:
-    """重复参数 + 逗号分隔 + 大小写两种写法，去重保序。"""
+    """重复参数 + 逗号分隔 + 大小写两种写法，去重保序。
+
+    `|` 也当分隔符：Thru3D 这类客户端把多选的类型/标签/片商拼成
+    `Genres=a|b`（Emby 的管道写法），只按逗号切会把 `a|b` 当成一个名字，
+    查不到标签就静默退化成「整库」。
+    """
     out: List[str] = []
     qp = request.query_params
     for key in keys:
         values = qp.getlist(key) if hasattr(qp, "getlist") else []
         for raw in values:
-            for piece in (raw or "").split(","):
+            for piece in (raw or "").replace("|", ",").split(","):
                 piece = piece.strip()
                 if piece and piece not in out:
                     out.append(piece)
@@ -56,13 +61,7 @@ def _stash_tag_id(token: str) -> Optional[str]:
 
 
 async def _tag_id_by_name(stash, name: str) -> Optional[str]:
-    data = await stash.query(
-        "query($n: String!) { findTags(tag_filter: {name: {value: $n, modifier: EQUALS}}, "
-        "filter: {per_page: 5}) { tags { id name } } }", {"n": name})
-    tags = (data.get("findTags") or {}).get("tags") or []
-    match = next((t for t in tags
-                  if (t.get("name") or "").strip().lower() == name.strip().lower()), None)
-    return str(match["id"]) if match and match.get("id") else None
+    return await entity_ids.resolve_entity_id(stash.query, "tag", name, cached=False)
 
 
 async def resolve_tag_ids(stash, tokens: Iterable[str]) -> List[str]:
@@ -104,6 +103,16 @@ def merge(scope: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
         return dict(scope)
     out = dict(scope)
     for key, value in extra.items():
+        if key == "studios" and key in out:
+            # 库作用域（比如按片商建的自定义库）与用户筛选同时存在时取交集，
+            # 否则筛选会把库的限定覆盖掉、返回库外的片。
+            scoped = list(out["studios"].get("value") or [])
+            picked = [s for s in (value.get("value") or []) if s in scoped]
+            merged = dict(out["studios"])
+            merged["value"] = picked
+            merged["modifier"] = "INCLUDES"
+            out["studios"] = merged
+            continue
         if key != "tags" or key not in out:
             out[key] = value
             continue
@@ -160,6 +169,17 @@ async def scene_extra(request: Request, stash) -> Dict[str, Any]:
     if ids:
         tag_sets.append(ids)
 
+    # 片商筛选：Thru3D / 网页端筛选菜单发 `StudioIds=studio-123|studio-456`
+    # （多个用管道拼）。只认 GenreIds/TagIds 的话这条筛选静默失效。
+    studio_tokens = _multi(request, "StudioIds", "studioIds")
+    studio_ids: List[str] = []
+    for token in studio_tokens:
+        raw_id = token[len("studio-"):] if token.startswith("studio-") else token
+        if raw_id.isdigit() and raw_id not in studio_ids:
+            studio_ids.append(raw_id)
+    if studio_ids:
+        out["studios"] = {"value": studio_ids, "modifier": "INCLUDES"}
+
     if wants_favorite(request):
         fav_id = None
         if runtime.FAVORITE_TAG:
@@ -195,6 +215,28 @@ async def scene_extra(request: Request, stash) -> Dict[str, Any]:
         out["play_count"] = {"value": 0, "modifier": "GREATER_THAN"}
     elif "isunplayed" in filters:
         out["play_count"] = {"value": 0, "modifier": "EQUALS"}
+
+    # Thru3D 这类客户端不用 `Filters=`，而是单独发 `IsPlayed=true|false`
+    # （界面的「已看 / 未看」）。不认这条就等于筛选按钮点了没反应、回整库。
+    if "play_count" not in out:
+        played_raw = (request.query_params.get("IsPlayed")
+                      or request.query_params.get("isPlayed") or "").strip().lower()
+        if played_raw in ("true", "1"):
+            out["play_count"] = {"value": 0, "modifier": "GREATER_THAN"}
+        elif played_raw in ("false", "0"):
+            out["play_count"] = {"value": 0, "modifier": "EQUALS"}
+
+    # 最低评分：客户端发 0..10 的 `MinCommunityRating`（min_rating / 10），
+    # Stash 是 0..100 的整数 `rating100`。Stash 没有 GREATER_THAN_OR_EQUAL，
+    # 用「> v-1」表达 >= v。
+    try:
+        min_rating = float(request.query_params.get("MinCommunityRating")
+                           or request.query_params.get("minCommunityRating") or 0)
+    except (TypeError, ValueError):
+        min_rating = 0.0
+    if min_rating > 0:
+        out["rating100"] = {"value": max(0, int(round(min(min_rating, 10.0) * 10)) - 1),
+                            "modifier": "GREATER_THAN"}
 
     # 只取有封面的影片（首页轮播）：Stash 的 NOT 必须挂在 AND 里
     if wants_cover(request):

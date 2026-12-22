@@ -97,10 +97,15 @@ function config() {
         }
     }
     result.mode = normalizeMode(result.mode) || "mp4";
+    // 老记录用 soundOnTap（只有触屏出声），现在两路统一成一个 sound 开关
+    if (result.sound === undefined && result.soundOnTap !== undefined) result.sound = result.soundOnTap;
+    delete result.soundOnTap;
     // 公共模式保护优先级最高：开着就锁 webp（mp4 预览会被后端换成公开测试片）
     if (server.publicWebp) result.mode = "webp";
     result.enabled = result.enabled !== false && result.enabled !== "false";
-    result.soundOnTap = result.soundOnTap !== false && result.soundOnTap !== "false";
+    result.sound = result.sound !== false && result.sound !== "false";
+    // 服务端「卡片预览出声」压过本地：公共模式下对外展示时可以一键静音
+    if (server.sound === true || server.sound === false) result.sound = server.sound;
     result.hoverDelayMs = nonNegative(result.hoverDelayMs, DEFAULTS.hoverDelayMs);
     result.tapMaxMs = positive(result.tapMaxMs, DEFAULTS.tapMaxMs);
     result.touchMoveCancelPx = nonNegative(result.touchMoveCancelPx, DEFAULTS.touchMoveCancelPx);

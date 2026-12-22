@@ -1,8 +1,9 @@
 # Stash 卡片 · 悬停动态预览
 
-> 对齐原版 Stash（`:9999`）的场景卡片：鼠标停在卡片上、手机上碰一下，封面上原地
-> 播放这一段动画预览，移开即停。预览源两种（mp4【默认】/ 动画 WebP），
+> 对齐原版 Stash（`:9999`）的场景卡片：鼠标指到卡片**立刻**在封面上原地播放这一段
+> 动画预览，手机上点一下再播，移开即停。预览源两种（mp4【默认】/ 动画 WebP），
 > 管理界面「Emby 网关 → 公共模式」里一键切换；公共模式打开时自动锁成动画 WebP。
+> 声音一个开关管两路（悬停 / 点按），同样在那个页面里改。
 > 后端两条映射本来就已就位，这条脚本只是把它们接到网页端卡片上。
 
 ## 条目信息
@@ -10,7 +11,7 @@
 | 项 | 值 |
 |---|---|
 | 线上条目名 | `Stash 卡片预览`（「个性化管理」里按名字匹配） |
-| 产物文件 | `dist/stash-card-preview.js` · 466 行 / 14.2 KB |
+| 产物文件 | `dist/stash-card-preview.js` · 672 行 / 21.4 KB |
 | 源码 | `src/stash-card-preview/`（8 个模块，手写，非迁移） |
 | 构建 | `node build.mjs stash-card-preview` |
 | 部署 | `python3 tools/deploy.py --only stash-card-preview --add-missing --apply` |
@@ -21,9 +22,9 @@
 | 文件 | 标题 | 职责 |
 |---|---|---|
 | `env.js` | 运行环境 | `window` / `document` 引用 |
-| `10-constants.js` | 常量与状态 | `BUILD`、样式 id、localStorage 键、卡片封面里 `scene-<id>` 的正则、`DEFAULTS`（`mode` / 延迟 / 超时 / 冷却）、`state`（单例 video/img、计时器、失败表、服务端开关）、`log` |
-| `15-server.js` | 服务端开关 | 每 4s + 切页 + 页面可见时读 `PublicMode/Configuration` 的 `CardPreviewMode` / `CardPreviewPublicWebp`（管理界面一键开关），拿不到就用本地默认值 |
-| `20-config.js` | 配置读取与切换 | 默认值 ← 服务端开关 ← `window.StashCardPreviewConfig` ← localStorage 合并、`mode` 归一化（公共模式强制 WebP）、`setMode` / `setEnabled` |
+| `10-constants.js` | 常量与状态 | `BUILD`、样式 id、localStorage 键、卡片封面里 `scene-<id>` 的正则、`DEFAULTS`（`mode` / `sound` / `hoverDelayMs` / 超时 / 冷却）、`state`（单例 video/img、计时器、失败表、服务端开关）、`log` |
+| `15-server.js` | 服务端开关 | 每 4s + 切页 + 页面可见时读 `PublicMode/Configuration` 的 `CardPreviewMode` / `CardPreviewPublicWebp` / `CardPreviewSound`（管理界面一键开关），拿不到就用本地默认值 |
+| `20-config.js` | 配置读取与切换 | 默认值 ← 服务端开关 ← `window.StashCardPreviewConfig` ← localStorage 合并、`mode` 归一化（公共模式强制 WebP）、`sound` 归一化（服务端出声开关压过本地）、`setMode` / `setEnabled` |
 | `30-target.js` | 卡片识别 | `cardOf`（向上找 `.card`）、`isLibraryCard`（媒体库轨 + 详情页的 `.similarItemsContainer` / `.linkedItems`）、`sceneIdOf`（从 `img.src` / `background-image` 取 `scene-<id>`）、`layerHost`（`.cardImageContainer`） |
 | `40-overlay.js` | 覆盖层 | 样式注入、单例 `<video>` / `<img>` 创建、搬移挂载、`hide`（`pause` + 断 `src` 断下载） |
 | `50-playback.js` | 播放调度 | `start` / `stop` / `clearCurrent`、mp4 失败退 webp、出画面才淡入、超时与失败冷却 |
@@ -54,8 +55,8 @@
 |---|---|---|
 | `mode` | `"mp4"` | `mp4` / `webp` / `auto`（auto = 先 mp4，出错退 webp）；服务端开关（`CARD_PREVIEW_MODE`）会覆盖它，公共模式强制 WebP 优先级最高 |
 | `enabled` | `true` | 关掉后完全不拦截 |
-| `soundOnTap` | `true` | 触屏点一下起播时带声音（悬停永远静音） |
-| `hoverDelayMs` | `260` | 鼠标停多久才开始拉预览（快速划过一屏不下载） |
+| `sound` | `true` | 预览是否出声：鼠标悬停与触屏点按同一个开关（mp4 才有音轨）；服务端 `CARD_PREVIEW_SOUND` 压过它 |
+| `hoverDelayMs` | `0` | 鼠标停多久才开始拉预览；`0` = 立刻起播（想回到「停一下再播」自己调大） |
 | `tapMaxMs` | `600` | 按下到松手超过这个时长就不算轻触（不起播） |
 | `startTimeoutMs` | `2500` | 超过这个时间还没出画面就放弃 |
 | `failureTtlMs` | `600000` | 同一场景失败后的冷却期 |
@@ -64,14 +65,15 @@
 
 合并顺序：`DEFAULTS` → **服务端开关**（`CARD_PREVIEW_MODE`）→ `window.StashCardPreviewConfig`
 → `localStorage`；`CARD_PREVIEW_PUBLIC_WEBP` 且公共模式打开时最后再强制 `webp`
-（mp4 预览在公共模式下会被后端换成公开测试片，卡片上不该出现测试片）。
+（mp4 预览在公共模式下会被后端换成公开测试片，卡片上不该出现测试片）；
+`CARD_PREVIEW_SOUND` 是布尔时最后压过 `sound`（对外展示可统一静音）。
 
 localStorage 记录里带 `__v` 版本戳（当前 4）：每次改默认预览源就 +1，老记录里的 `mode`
 首次读到时**丢掉一次**，直接吃新默认；之后 `setMode` 照常写入，不会被再丢掉。
 
 **一键开关**（推荐，全端统一）：管理界面「Emby 网关 → 公共模式 → 卡片预览」的
-「预览源」下拉 + 「公共模式下强制动画 WebP」开关，存 `CARD_PREVIEW_MODE` /
-`CARD_PREVIEW_PUBLIC_WEBP`，脚本每 4 秒读一次，改完最多 4 秒生效。
+「预览源」下拉 + 「公共模式下强制动画 WebP」+「预览出声」开关，存 `CARD_PREVIEW_MODE` /
+`CARD_PREVIEW_PUBLIC_WEBP` / `CARD_PREVIEW_SOUND`，脚本每 4 秒读一次，改完最多 4 秒生效。
 
 只改当前设备：`StashCardPreview.setMode("webp")` / `("mp4")` / `("auto")`、
 `StashCardPreview.setEnabled(false)`、`StashCardPreview.mode`、
@@ -79,18 +81,19 @@ localStorage 记录里带 `__v` 版本戳（当前 4）：每次改默认预览�
 
 ## 行为
 
-- **鼠标悬停**：停 260ms 开始拉预览，**始终静音**（悬停不是用户手势，带声音会被自动播策略拦，
-  桌面滚一遍卡片也会一起响）；出画面后 180ms 淡入盖住封面；移开立刻
-  `pause` + 断 `src`（没下完的 Range 请求一起断），不留在后台。
+- **鼠标悬停**：指到卡片**立刻**起播（`hoverDelayMs` 默认 `0`，不再等一段），出画面后
+  180ms 淡入盖住封面；移开立刻 `pause` + 断 `src`（没下完的 Range 请求一起断），不留在后台。
+  声音同触屏一个开关（`sound`），悬停不是用户手势，被自动播策略拦下时退回静音继续播。
 - **触屏**：**点一下才开始播**（松手时位移 ≤ `touchMoveCancelPx` 且时长 ≤ `tapMaxMs`），
-  然后一直循环，直到滚出视口 / 切页 / 点别的卡。**点这一下是用户手势，带声音播**
-  （预览片本身有 AAC 音轨，`soundOnTap`）；点按起播若是被自动播策略拦下，退回静音继续播。
+  然后一直循环，直到滚出视口 / 切页 / 点别的卡。**点这一下是用户手势**，按同一个 `sound`
+  开关决定是否出声（预览片本身有 AAC 音轨）；被自动播策略拦下时退回静音继续播。
   滑动、双指缩放、长按（浏览器发 `pointercancel`，或位移/时长超阈值）**一律不起播**，
   也不打断正在播的预览。预览正在播的那张卡再点一下 → 这一下放行进详情（Emby 原生导航），
   预览收掉；起播那一下的 click 被吞掉（只在这张卡真的起播时才吞）。
-- **声音**：`<video>` 单例默认 `muted`（悬停自动播的前提）。触屏点一下时 `start(card, itemId, true)`
-  把 `muted` 关掉、`volume=1` 再 `play()`；`play()` 被拒（无用户手势/系统策略）时自动
-  `muted=true` 重试，画面不丢，日志里出「带声音起播被拦下，改静音」。
+- **声音**：鼠标悬停与触屏点按共用一个开关（`sound`，服务端 `CARD_PREVIEW_SOUND` 可覆盖）。
+  `start()` 里按它决定起播时 `muted` 与否、`volume=1` 再 `play()`；`play()` 被拒
+  （无用户手势/系统策略）时自动 `muted=true` 重试，画面不丢，日志里出「带声音起播被拦下，改静音」。
+  动画 WebP 没有音轨，开关对 webp 源无效果。
 - **作用范围**：卡片必须在 `.itemsContainer` 里；图地址带 `/Images/Chapter/`、以及
   演员/片商/合集/库磁贴（没有 `scene-<id>`）一律不动。
   详情页里**只放行两条内容轨**：`.similarItemsContainer`（影片详情「其他类似」）与

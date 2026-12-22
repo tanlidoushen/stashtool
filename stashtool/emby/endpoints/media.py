@@ -29,7 +29,7 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
-from .. import runtime
+from .. import media_cache, runtime
 from ..mapping import scene as scene_map
 from ..runtime import stash_query
 
@@ -46,14 +46,11 @@ _THUMB_CACHE_HEADERS = {"Cache-Control": "public, max-age=86400"}
 # 进程内缓存（sprite bytes / 解码 Image / 单帧 JPEG 共用一套预算）
 # ===========================================================================
 
-_FRAME_CACHE: "OrderedDict[tuple, list]" = OrderedDict()
-_FRAME_CACHE_BYTES = 0
-_FRAME_CACHE_MAX_BYTES = 96 * 1024 * 1024   # 96MB 总量上限
-_FRAME_CACHE_TTL = 3600                     # 1 小时未访问即清除
-
-_SPRITE_INFO_CACHE: Dict[str, Tuple[float, Any]] = {}
-_VTT_CACHE: Dict[str, Tuple[float, Optional[List[tuple]]]] = {}
-_MARKER_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+# 缓存实现与容量口径都在 media_cache（TTLCache）：帧 96MB / 1h，sprite·vtt·marker 1h。
+_FRAME_CACHE = media_cache.frame_cache
+_SPRITE_INFO_CACHE = media_cache.sprite_info_cache
+_VTT_CACHE = media_cache.vtt_cache
+_MARKER_CACHE = media_cache.marker_cache
 
 _DECODE_LOCKS: Dict[int, asyncio.Lock] = {}
 _HTTP_CLIENTS: Dict[int, httpx.AsyncClient] = {}
@@ -85,72 +82,6 @@ async def _http_client() -> httpx.AsyncClient:
         )
         _HTTP_CLIENTS[key] = client
     return client
-
-
-def _approx_size(value: Any) -> int:
-    """缓存值内存估算：PIL Image 按 w*h*bands，bytes 按 len。"""
-    if hasattr(value, "size") and hasattr(value, "getbands"):
-        try:
-            return value.size[0] * value.size[1] * len(value.getbands())
-        except Exception:
-            pass
-    try:
-        return len(value)
-    except Exception:
-        return 1024
-
-
-def _cache_get(key: tuple, ttl: int = _FRAME_CACHE_TTL) -> Any:
-    """命中刷新访问时间并 move_to_end（LRU）；超 TTL 视为未命中。"""
-    global _FRAME_CACHE_BYTES
-    entry = _FRAME_CACHE.pop(key, None)
-    if entry is None:
-        return None
-    ts, value = entry[0], entry[1]
-    if ttl and time.time() - ts > ttl:
-        _FRAME_CACHE_BYTES -= _approx_size(value)
-        return None
-    _FRAME_CACHE[key] = [time.time(), value]
-    return value
-
-
-def _cache_put(key: tuple, value: Any) -> None:
-    global _FRAME_CACHE_BYTES
-    old = _FRAME_CACHE.pop(key, None)
-    if old is not None:
-        _FRAME_CACHE_BYTES -= _approx_size(old[1])
-    _FRAME_CACHE[key] = [time.time(), value]
-    _FRAME_CACHE_BYTES += _approx_size(value)
-    _trim_cache(time.time())
-
-
-def _trim_cache(now: float) -> None:
-    """①头部（最久未访问）超 TTL 逐个清除；②总字节超预算挤掉最旧。"""
-    global _FRAME_CACHE_BYTES
-    while _FRAME_CACHE:
-        oldest = next(iter(_FRAME_CACHE.values()))
-        if _FRAME_CACHE_TTL and now - oldest[0] > _FRAME_CACHE_TTL:
-            _, popped = _FRAME_CACHE.popitem(last=False)
-            _FRAME_CACHE_BYTES -= _approx_size(popped[1])
-        else:
-            break
-    while _FRAME_CACHE_BYTES > _FRAME_CACHE_MAX_BYTES and _FRAME_CACHE:
-        _, popped = _FRAME_CACHE.popitem(last=False)
-        _FRAME_CACHE_BYTES -= _approx_size(popped[1])
-
-
-def _ttl_get(store: Dict[str, Tuple[float, Any]], key: str, ttl: int = 3600) -> Any:
-    entry = store.get(key)
-    if entry is None:
-        return None
-    if ttl and time.time() - entry[0] > ttl:
-        store.pop(key, None)
-        return None
-    return entry[1]
-
-
-def _ttl_put(store: Dict[str, Tuple[float, Any]], key: str, value: Any) -> None:
-    store[key] = (time.time(), value)
 
 
 # ===========================================================================
@@ -190,7 +121,7 @@ async def fetch_from_stash(url: str, timeout: float = 15.0) -> Optional[Tuple[by
 
 async def scene_sprite_info(scene_id: str) -> Tuple[Optional[str], Optional[str], Dict[str, Any]]:
     """(sprite_url, vtt_url, scene{paths,files})，按 scene_id 缓存。"""
-    cached = _ttl_get(_SPRITE_INFO_CACHE, scene_id)
+    cached = _SPRITE_INFO_CACHE.get(scene_id)
     if cached is not None:
         return cached
     result: Tuple[Optional[str], Optional[str], Dict[str, Any]] = (None, None, {})
@@ -209,21 +140,21 @@ async def scene_sprite_info(scene_id: str) -> Tuple[Optional[str], Optional[str]
         result = (paths.get("sprite"), paths.get("vtt"), scene)
     except Exception as exc:
         log.warning("sprite info %s failed: %s", scene_id, exc)
-    _ttl_put(_SPRITE_INFO_CACHE, scene_id, result)
+    _SPRITE_INFO_CACHE.put(scene_id, result)
     return result
 
 
 async def get_sprite_data(scene_id: str, sprite_url: str) -> Optional[bytes]:
     """sprite 原始字节（缓存；拖动进度条时命中率极高）。"""
     key = ("sprite", scene_id)
-    cached = _cache_get(key)
+    cached = _FRAME_CACHE.get(key)
     if cached is not None:
         return cached
     fetched = await fetch_from_stash(sprite_url, timeout=15)
     if not fetched or not fetched[0]:
         return None
     data = fetched[0]
-    _cache_put(key, data)
+    _FRAME_CACHE.put(key, data)
     return data
 
 
@@ -265,7 +196,7 @@ def _parse_vtt(text: str) -> List[tuple]:
 
 async def get_vtt_cues(scene_id: str, vtt_url: str) -> Optional[List[tuple]]:
     """解析后的 cue 列表 [(start_ms, x, y, w, h), ...]，无 VTT 返回 None。"""
-    cached = _ttl_get(_VTT_CACHE, scene_id)
+    cached = _VTT_CACHE.get(scene_id)
     if cached is not None:
         return cached or None
     fetched = await fetch_from_stash(vtt_url, timeout=15)
@@ -275,7 +206,7 @@ async def get_vtt_cues(scene_id: str, vtt_url: str) -> Optional[List[tuple]]:
         cues = _parse_vtt(fetched[0].decode("utf-8", errors="ignore"))
     except Exception:
         cues = []
-    _ttl_put(_VTT_CACHE, scene_id, cues)
+    _VTT_CACHE.put(scene_id, cues)
     return cues or None
 
 
@@ -370,23 +301,23 @@ async def cut_frame(scene_id: str, index: int, cues, data: Optional[bytes] = Non
     优先用缓存的解码 Image（毫秒级），没有则加锁解码一次（~40ms）后复用；
     调用方已下载的 `data` 作为缓存被挤掉时的兜底，避免拖动中途 404。
     """
-    img = _cache_get(("decoded", scene_id))
+    img = _FRAME_CACHE.get(("decoded", scene_id))
     if img is None:
         async with _decode_lock():
-            img = _cache_get(("decoded", scene_id))
+            img = _FRAME_CACHE.get(("decoded", scene_id))
             if img is None:
-                sprite = _cache_get(("sprite", scene_id))
+                sprite = _FRAME_CACHE.get(("sprite", scene_id))
                 if sprite is None:
                     if not data:
                         return None
                     sprite = data
-                    _cache_put(("sprite", scene_id), sprite)
+                    _FRAME_CACHE.put(("sprite", scene_id), sprite)
                 try:
                     img = await asyncio.to_thread(_decode_sprite, sprite)
                 except Exception as exc:
                     log.warning("sprite decode failed for %s: %s", scene_id, exc)
                     return None
-                _cache_put(("decoded", scene_id), img)
+                _FRAME_CACHE.put(("decoded", scene_id), img)
     return await asyncio.to_thread(_crop_from_image, img, index, cues)
 
 
@@ -400,7 +331,7 @@ async def fetch_scene_markers(scene_id: str) -> List[Dict[str, Any]]:
     `scenes: { value: [id], modifier: INCLUDES }` 是 MultiCriterionInput 的
     数组形态；字符串形态与 EQUALS 在 Stash v0.31 静默失效。
     """
-    cached = _ttl_get(_MARKER_CACHE, scene_id)
+    cached = _MARKER_CACHE.get(scene_id)
     if cached is not None:
         return cached
     markers: List[Dict[str, Any]] = []
@@ -420,7 +351,7 @@ async def fetch_scene_markers(scene_id: str) -> List[Dict[str, Any]]:
     except Exception as exc:
         log.warning("fetch markers %s failed: %s", scene_id, exc)
         return []
-    _ttl_put(_MARKER_CACHE, scene_id, markers)
+    _MARKER_CACHE.put(scene_id, markers)
     return markers
 
 
@@ -730,7 +661,7 @@ async def thumbnail_image(item_id: str, request: Request, user_id: str = "") -> 
         return Response(status_code=404)
 
     cache_key = ("thumb", scene_id, index, 160)
-    hit = _cache_get(cache_key)
+    hit = _FRAME_CACHE.get(cache_key)
     if hit is not None:
         return Response(content=hit, media_type="image/jpeg", headers=_THUMB_CACHE_HEADERS)
     try:
@@ -747,7 +678,7 @@ async def thumbnail_image(item_id: str, request: Request, user_id: str = "") -> 
         buf = io.BytesIO()
         frame.save(buf, format="JPEG", quality=90)
         jpeg = buf.getvalue()
-        _cache_put(cache_key, jpeg)
+        _FRAME_CACHE.put(cache_key, jpeg)
         return Response(content=jpeg, media_type="image/jpeg", headers=_THUMB_CACHE_HEADERS)
     except Exception as exc:
         log.warning("Thumbnail image %s tag=%s failed: %s", item_id, tag, exc)
@@ -855,6 +786,11 @@ async def item_images(item_id: str, request: Request, user_id: str = "") -> Resp
     """
     if not item_id:
         return JSONResponse([])
+    # 库磁贴的 32hex GUID（THRU3D_GUID_IDS）与 Images/{type} 同口径先还原，
+    # 否则清单里的 Path 指回 GUID 那张不存在的图（延迟 import：router 引入了本模块）。
+    from ..router import _resolve_library_id
+
+    item_id = _resolve_library_id(request, item_id)
 
     if item_id.startswith("scene-"):
         sid = item_id.split("-", 1)[1]

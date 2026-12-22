@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StashDB 语料与抓取 · 设计稿</title>
+<style>
+:root{
+  --bg:#f5f4f1; --surface:#fff; --surface-2:#faf9f7; --surface-3:#f0ede8;
+  --input-bg:#fff; --fg:#25211d; --fg-muted:#746d65; --fg-faint:#9a9289;
+  --border:#e6e1da; --border-strong:#cfc5b9; --ring:rgba(138,106,82,.22);
+  --primary:#806047; --primary-hover:#684a35; --primary-fg:#fff;
+  --primary-soft:#f1e8df; --primary-soft-fg:#6f4e35;
+  --ok:#327a52; --warn:#9b621e; --bad:#ad4842;
+  --ok-soft:#e9f4ed; --warn-soft:#fbf1df; --bad-soft:#faecea;
+  --shadow-card:0 1px 2px rgba(45,35,25,.035); --shadow-float:0 18px 50px rgba(30,22,16,.18);
+  --radius:12px; color-scheme:light;
+}
+html[data-theme="dark"]{
+  --bg:#171512; --surface:#211e1a; --surface-2:#27231e; --surface-3:#312b24;
+  --input-bg:#1c1915; --fg:#f0eae3; --fg-muted:#b7aca0; --fg-faint:#968b80;
+  --border:#3c352d; --border-strong:#5b4c3e; --ring:rgba(195,154,118,.28);
+  --primary:#c39a76; --primary-hover:#dab795; --primary-fg:#241b14;
+  --primary-soft:#392d23; --primary-soft-fg:#e1bc98;
+  --ok:#79c798; --warn:#e4ad68; --bad:#ed928b;
+  --ok-soft:#21372a; --warn-soft:#3c3020; --bad-soft:#412523;
+  --shadow-card:0 1px 2px rgba(0,0,0,.24); --shadow-float:0 20px 60px rgba(0,0,0,.5);
+  color-scheme:dark;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",sans-serif;
+  padding:16px 14px 60px;max-width:760px;margin:0 auto}
+h1{font-size:17px;margin:0 0 4px}
+h2{font-size:14px;margin:26px 0 10px;color:var(--fg-muted);font-weight:600;letter-spacing:.02em}
+.lead{color:var(--fg-muted);font-size:12.5px;margin:0 0 14px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+  box-shadow:var(--shadow-card);padding:14px}
+.small{font-size:12px}
+.muted{color:var(--fg-muted)}
+.faint{color:var(--fg-faint)}
+.row{display:flex;align-items:center;gap:8px}
+.between{justify-content:space-between}
+.wrap{flex-wrap:wrap}
+.grow{flex:1;min-width:0}
+
+button{font:inherit;color:inherit;cursor:pointer}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  min-height:34px;padding:6px 12px;border:1px solid var(--border);border-radius:9px;
+  background:var(--surface);font-size:12.5px;transition:.12s}
+.btn:hover{border-color:var(--border-strong);background:var(--surface-2)}
+.btn.primary{background:var(--primary);border-color:var(--primary);color:var(--primary-fg);font-weight:600}
+.btn.primary:hover{background:var(--primary-hover);border-color:var(--primary-hover)}
+.btn.ghost{border-style:dashed;color:var(--fg-muted)}
+.btn.danger{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,var(--border))}
+.btn[disabled]{opacity:.5;cursor:default}
+.btn.sm{min-height:28px;padding:4px 9px;font-size:12px;border-radius:8px}
+
+.tabs{display:flex;gap:6px;overflow-x:auto;padding:2px 0 8px;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tab{flex:0 0 auto;padding:8px 13px;border:1px solid var(--border);border-radius:10px;
+  background:var(--surface);font-size:13px;color:var(--fg);white-space:nowrap}
+.tab.active{background:var(--primary-soft);border-color:var(--primary-soft);
+  color:var(--primary-soft-fg);font-weight:600}
+.tab.gear{margin-left:auto;border-style:dashed;color:var(--fg-muted)}
+
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;
+  font-size:11.5px;font-weight:600;white-space:nowrap}
+.pill.ok{background:var(--ok-soft);color:var(--ok)}
+.pill.warn{background:var(--warn-soft);color:var(--warn)}
+.pill.bad{background:var(--bad-soft);color:var(--bad)}
+.pill.soft{background:var(--surface-3);color:var(--fg-muted)}
+.dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+
+.frame{border:1px solid var(--border);border-radius:16px;background:var(--surface);
+  padding:12px;position:relative;overflow:hidden}
+.hot{position:relative;outline:1.5px dashed color-mix(in srgb,var(--bad) 55%,transparent);
+  outline-offset:3px;border-radius:10px}
+.anno{position:absolute;right:0;top:-9px;background:var(--bad);color:#fff;
+  font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:999px;white-space:nowrap}
+.hot{margin-top:12px}
+
+.qrow{border:1px solid var(--border);border-radius:11px;background:var(--surface);
+  padding:10px 11px;margin-bottom:8px}
+.qrow.busy{border-color:color-mix(in srgb,var(--primary) 45%,var(--border))}
+.qrow.err{border-color:color-mix(in srgb,var(--bad) 40%,var(--border))}
+.qname{font-weight:600;font-size:13.5px}
+.qsub{font-size:11.5px;color:var(--fg-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ops{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}
+.meta{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin-top:7px;font-size:11.5px;color:var(--fg-muted)}
+.meta b{font-weight:600;color:var(--fg-muted);white-space:nowrap}
+
+.bar{height:6px;border-radius:999px;background:var(--surface-3);overflow:hidden;margin-top:8px}
+.bar > i{display:block;height:100%;background:var(--primary);width:0;transition:width .5s linear}
+.prog{font-size:11.5px;color:var(--fg-muted);margin-top:5px}
+
+input[type=text],input[type=number]{width:100%;min-height:34px;padding:6px 10px;border-radius:9px;
+  border:1px solid var(--border);background:var(--input-bg);color:var(--fg);font:inherit;font-size:13px}
+input[type=text]:focus,input[type=number]:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px var(--ring)}
+label.fld{display:block;font-size:11.5px;color:var(--fg-muted);margin:0 0 4px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+
+.sw{position:relative;width:40px;height:23px;flex:0 0 auto}
+.sw input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
+.sw i{position:absolute;inset:0;border-radius:999px;background:var(--surface-3);transition:.15s;pointer-events:none}
+.sw i::after{content:"";position:absolute;left:3px;top:3px;width:17px;height:17px;border-radius:50%;
+  background:var(--surface);box-shadow:0 1px 3px rgba(0,0,0,.25);transition:.15s}
+.sw input:checked + i{background:var(--primary)}
+.sw input:checked + i::after{transform:translateX(17px)}
+
+.res{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:10px;cursor:pointer}
+.res:hover,.res.sel{background:var(--surface-2)}
+.res.sel{outline:1.5px solid var(--primary)}
+
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--fg-muted);font-weight:600;font-size:11.5px}
+code{background:var(--surface-3);padding:1px 5px;border-radius:5px;font-size:11.5px;white-space:nowrap}
+.ask{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:12px 14px}
+.ask ol{margin:6px 0 0;padding-left:20px}
+.ask li{margin:7px 0;font-size:12.5px}
+.ask li em{font-style:normal;color:var(--primary-soft-fg);background:var(--primary-soft);
+  padding:1px 6px;border-radius:6px;font-size:11.5px;margin-left:4px}
+.theme{position:fixed;right:12px;top:12px;z-index:20}
+.drawer{border:1px solid var(--border-strong);border-radius:16px;background:var(--surface);
+  box-shadow:var(--shadow-float);padding:14px}
+.sep{height:1px;background:var(--border);margin:12px 0}
+.hint{font-size:11.5px;color:var(--fg-faint);margin-top:6px}
+</style>
+</head>
+<body>
+<button class="btn sm theme" id="themeBtn" type="button">☀︎ / ☾</button>
+
+<h1>StashDB 语料与抓取 · 设计稿</h1>
+<p class="lead">把「快捷标签全量语料」从 config.json 的 JSON 文本框，搬成页面里能看、能抓、能定时的面板。<br>
+下面三段：① 现状问题 ② 可点的新方案 ③ 落地说明；④ 是已定稿的取舍（按最完善方案定的，附理由）。</p>
+
+<h2>① 现状（现在只能这样用）</h2>
+<div class="frame">
+  <div class="row between" style="margin-bottom:10px">
+    <div class="qname">StashDB 浏览</div>
+    <div class="row" style="gap:6px">
+      <span class="btn sm" style="pointer-events:none">🔍</span>
+      <span class="btn sm" style="pointer-events:none">☾</span>
+    </div>
+  </div>
+  <div class="tabs">
+    <span class="tab active">全部</span>
+    <span class="tab">示例标签A</span>
+    <span class="tab hot">同步语料<span class="anno">只有一个动作</span></span>
+  </div>
+  <div class="hot" style="padding:10px;background:var(--surface-2);margin-top:6px">
+    <div class="small muted">设置页 →「快捷标签」字段：</div>
+    <pre class="small" style="font-family:ui-monospace,monospace;color:var(--fg-faint);margin:4px 0 0;overflow-x:auto;white-space:pre;font-size:11px">
+      [{"key":"anal","name":"示例标签A","label":"示例标签A","syncHours":8,"reconcileHours":24}]
+    </pre>
+    <div class="anno" style="right:6px;top:-9px">手写 JSON，改一条要懂 schema</div>
+  </div>
+  <div class="hint">· 抓多少条、上一次/下一次什么时候抓、有没有报错、占多少磁盘 —— 页面上全看不到<br>
+  · 想临时抓一个别的标签，只能改配置再等 5 分钟调度；抓错了只能手动改 JSON<br>
+  · 全量 16.8 万条要十几分钟，中途只有「同步中…」四个字</div>
+</div>
+
+<h2>② 新方案（可点：页签右侧「⚙ 语料」打开抽屉）</h2>
+
+<div class="row between" style="margin-bottom:8px">
+  <div class="tabs" style="padding:0;flex:1">
+    <button class="tab active" type="button">全部</button>
+    <button class="tab" type="button">示例标签A</button>
+    <button class="tab gear" type="button" id="openDrawer">⚙ 语料</button>
+  </div>
+</div>
+
+<div class="drawer" id="drawer">
+  <div class="row between" style="margin-bottom:10px">
+    <div>
+      <div class="qname">语料与抓取</div>
+      <div class="qsub">把标签的全部场景抓到本地，之后筛选/排序/分页都不回源</div>
+    </div>
+    <button class="btn sm" type="button" id="closeDrawer">✕</button>
+  </div>
+
+  <div class="qrow" style="background:var(--surface-2)">
+    <div class="row between">
+      <div class="grow">
+        <div class="qname" style="font-size:13px">定时抓取</div>
+        <div class="qsub">关掉后只保留现有语料，不再自动增量/对账</div>
+      </div>
+      <label class="sw"><input type="checkbox" id="globalSw" checked><i></i></label>
+    </div>
+    <div class="grid2" style="margin-top:10px">
+      <div><label class="fld">增量间隔（小时）</label><input type="number" value="8" min="1" max="168"></div>
+      <div><label class="fld">全量对账（小时）</label><input type="number" value="24" min="1" max="720"></div>
+    </div>
+    <div class="hint">磁盘占用 768 MB · 目录 <code>config/stashdb/quick-tags</code></div>
+  </div>
+
+  <div class="sep"></div>
+
+  <div class="row between" style="margin-bottom:8px">
+    <div class="row" style="gap:6px">
+      <button class="tab active sm" type="button" data-tab="list" style="padding:6px 11px">已配置 <span class="faint">3</span></button>
+      <button class="tab sm" type="button" data-tab="add" style="padding:6px 11px">+ 新增 / 一次性抓取</button>
+    </div>
+    <span class="pill soft">2 就绪 · 1 抓取中</span>
+  </div>
+
+  <div id="viewList">
+    <div class="qrow">
+      <div class="row between">
+        <div class="grow">
+          <div class="row" style="gap:7px">
+            <span class="qname">示例标签A</span><span class="qsub">Anal</span>
+          </div>
+          <div class="qsub">168,120 条 · 768 MB</div>
+        </div>
+        <span class="pill ok"><i class="dot"></i>就绪</span>
+      </div>
+      <div class="meta">
+        <b>上次增量</b><span>今天 09:11 · 扫 3 页，无变化</span>
+        <b>下次增量</b><span>今天 17:11</span>
+        <b>下次对账</b><span>明天 07:39（整份重抓 ≈ 10 分钟）</span>
+        <b>数据状态</b><span>完整 · 2026-12-11 07:39 对账通过</span>
+      </div>
+      <div class="ops">
+        <button class="btn sm primary" type="button" data-act="inc">立即增量</button>
+        <button class="btn sm" type="button" data-act="full">全量重抓</button>
+        <button class="btn sm" type="button" data-act="cycle">周期…</button>
+        <button class="btn sm" type="button" data-act="pause">暂停</button>
+        <button class="btn sm danger" type="button" data-act="del">删除</button>
+      </div>
+      <div class="cycle" hidden style="margin-top:10px">
+        <div class="grid2">
+          <div><label class="fld">增量（小时）</label><input type="number" value="8" min="1"></div>
+          <div><label class="fld">对账（小时）</label><input type="number" value="24" min="1"></div>
+        </div>
+        <div style="margin-top:8px"><label class="fld">条数上限（防呆）</label><input type="number" value="200000" min="1"></div>
+        <div class="ops"><button class="btn sm primary" type="button">保存</button><button class="btn sm" type="button" data-act="cycle">取消</button></div>
+      </div>
+    </div>
+
+    <div class="qrow busy">
+      <div class="row between">
+        <div class="grow">
+          <div class="row" style="gap:7px">
+            <span class="qname">示例标签A后口交</span><span class="qsub">Anal After Blowjob</span>
+          </div>
+          <div class="qsub">一次性 · 4,078 条 · 不进定时</div>
+        </div>
+        <span class="pill warn"><i class="dot"></i>抓取中</span>
+      </div>
+      <div class="bar"><i id="pbar" style="width:38%"></i></div>
+      <div class="row between" style="gap:10px">
+        <div class="prog" id="ptext">已抓 1,550 / 4,078（38%）· 260 条/秒 · 约 10 秒</div>
+        <button class="btn sm" type="button" data-act="cancel">取消</button>
+      </div>
+      <div class="hint">关掉面板不影响抓取，进度会继续跑；取消会清掉半成品、保留上一份可用语料。</div>
+    </div>
+
+    <div class="qrow">
+      <div class="row between">
+        <div class="grow">
+          <div class="row" style="gap:7px"><span class="qname">乳交</span><span class="qsub">Titty Fuck</span></div>
+          <div class="qsub">52,930 条 · 已暂停（语料保留、仍可用）</div>
+        </div>
+        <span class="pill soft"><i class="dot"></i>已暂停</span>
+      </div>
+      <div class="ops">
+        <button class="btn sm" type="button" data-act="resume">恢复定时</button>
+        <button class="btn sm" type="button" data-act="full">全量重抓</button>
+        <button class="btn sm danger" type="button" data-act="del">删除</button>
+      </div>
+    </div>
+
+    <div class="qrow err">
+      <div class="row between">
+        <div class="grow">
+          <div class="row" style="gap:7px"><span class="qname">调教</span><span class="qsub">BDSM</span></div>
+          <div class="qsub">上次失败：<span style="color:var(--bad)">not authorized</span>（会话过期）</div>
+        </div>
+        <span class="pill bad"><i class="dot"></i>失败</span>
+      </div>
+      <div class="ops">
+        <button class="btn sm primary" type="button" data-act="inc">重试</button>
+        <button class="btn sm" type="button" data-act="del">删除</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="viewAdd" hidden>
+    <label class="fld">搜索标签（中文 / 英文 / 别名，本地标签索引优先）</label>
+    <input type="text" id="tagQ" placeholder="例如：示例标签A、Anal、口交…" autocomplete="off">
+    <div id="tagRes" style="margin-top:8px"></div>
+
+    <div id="pickBox" hidden>
+      <div class="sep"></div>
+      <div class="small muted">选中后选一种抓法：</div>
+      <div class="row" style="gap:8px;margin-top:8px">
+        <button class="btn primary" type="button" id="addSched" style="flex:1">加入定时抓取</button>
+        <button class="btn" type="button" id="addOnce" style="flex:1">只抓这一次</button>
+      </div>
+      <div class="hint">「加入定时抓取」= 全量抓一份 + 之后按全局周期增量/对账；<br>
+        「只抓这一次」= 立刻全量抓一份，抓完保留语料可浏览，但不再自动更新（之后可一键转成定时）。</div>
+    </div>
+
+    <div class="sep"></div>
+    <div class="small muted">这一版只支持「单标签全量」；多标签/演员/关键词等组合条件仍走上游窗口（与现在一致）。</div>
+  </div>
+
+  <div class="sep"></div>
+  <div class="hint">语料只在服务端；页面里点标签筛选时，后端发现「这个标签有语料」会自动用整份语料（真值 + 毫秒翻页）。</div>
+</div>
+
+<h2>③ 落地说明</h2>
+<div class="card" style="overflow-x:auto">
+<table>
+  <tr><th>界面元素</th><th>行为</th><th>后端</th></tr>
+  <tr><td>页签右侧「⚙ 语料」</td><td>打开抽屉（桌面右侧 420px，手机全屏底部抽屉）；取代现「同步语料」按钮</td><td>—</td></tr>
+  <tr><td>全局「定时抓取」开关 + 两个间隔</td><td>关 = 只保留语料不再自动抓；间隔写进每条配置的默认值</td><td><code>POST /quick-tags/settings</code>（新）</td></tr>
+  <tr><td>行内状态胶囊</td><td>就绪 / 抓取中 / 已暂停 / 失败 / 未就绪</td><td><code>GET /quick-tags</code> 扩字段</td></tr>
+  <tr><td>立即增量</td><td>头部扫描，通常 2–10 秒，结束提示「无变化 / +N 条」</td><td><code>POST /quick-tags/sync {key}</code>（已有）</td></tr>
+  <tr><td>全量重抓 / 对账</td><td>整份重抓重写，行内显示进度条 + 可取消</td><td><code>POST /quick-tags/sync {key, full:true}</code>（已有）+ 进度字段（新）</td></tr>
+  <tr><td>周期…</td><td>行内展开：增量/对账小时数、条数上限，保存即生效</td><td><code>PATCH /quick-tags/{key}</code>（新）</td></tr>
+  <tr><td>暂停 / 恢复 / 删除</td><td>暂停=保留语料停定时；删除=同时删 jsonl+meta（可勾「保留文件」）</td><td><code>PATCH</code> / <code>DELETE /quick-tags/{key}</code>（新）</td></tr>
+  <tr><td>取消抓取</td><td>中断进行中的抓取，清掉 <code>.tmp</code>，保留上一份可用语料</td><td><code>POST /quick-tags/{key}/cancel</code>（新，需给抓取任务加 cancel）</td></tr>
+  <tr><td>新增 / 一次性抓取</td><td>复用现有标签搜索（<code>tag-search</code>）；一次性 = 配置标 <code>schedule:false</code></td><td><code>POST /quick-tags</code>（新）</td></tr>
+  <tr><td>进度</td><td>抓取中每页更新：已抓/总数、百分比、速度、剩余估计</td><td>status 里加 <code>progress{fetched,total,rate,startedAt}</code>（新）</td></tr>
+  <tr><td>设置页「快捷标签」JSON 字段</td><td>从表单撤掉，改一行「在 StashDB 浏览页管理 →」链接</td><td>键保留；保存时用面板下发的列表</td></tr>
+  <tr><td>磁盘上限</td><td>超上限按最久未同步整份淘汰并提示</td><td><code>STASHDB_QUICK_DISK_MB</code>（新，默认 5120）</td></tr>
+</table>
+</div>
+
+<h2>④ 已定稿（按最完善的方案，逐条给了理由）</h2>
+<div class="ask">
+<ol>
+  <li><strong>入口只有一个</strong>：StashDB 页页签右侧「⚙ 语料」抽屉。设置页那个裸 JSON 字段（<code>STASHDB_QUICK_TAGS</code>）从表单里撤掉，换成一行「语料在 StashDB 浏览页管理 →」链接（键仍保留，方便导入导出/脚本）。两个地方都能改必然漂移。</li>
+  <li><strong>「只抓这一次」抓完保留语料、不进定时</strong>，行上标「一次性」并给「转为定时」：临时看某个标签的场景是常见需求，抓完就删等于白抓；自动转定时又会偷偷多一份每天几十分钟的抓取。</li>
+  <li><strong>做「取消抓取」</strong>：全量十几分钟，卡住/抓错只能干等不可接受；取消 = 中断任务 + 删 <code>.tmp</code> + 保留上一份语料（旧数据仍能浏览，列表标「可能过期」）。</li>
+  <li><strong>定时 = 全局默认 + 单条覆盖</strong>：全局一个总开关（出门/排障时一键停），默认周期写在新条目上；单条想抓得勤/懒再单独设。全局关掉时手动「立即增量/全量重抓」仍然可用。</li>
+  <li><strong>删除默认连文件一起删</strong>，确认弹窗里给「仅移出定时（保留 768MB 语料）」：用户点删除 90% 是想腾空间；「仅移出」是少数派需求，放次要按钮。</li>
+  <li><strong>磁盘上限默认 5GB</strong>，超了按「最久没同步」整份淘汰并提示：单标签最大约 0.8GB，5GB ≈ 6 份大语料；有上限才不会某天塞满系统盘。</li>
+</ol>
+<p class="hint" style="margin-top:10px">附加的细节（同样按最完善处理）：<br>
+· 新增时如果该标签已有语料 → 直接提示「已存在」并跳到那一行，不重复创建；<br>
+· 「加入定时抓取」前给出预计耗时（按 <code>条数 ÷ 250 条/秒</code> 估），超过 3 万条先提示；<br>
+· 每行「上次增量」可点开看最近一次的结果（无变化 / +N 条 / 失败原因），不用翻日志；<br>
+· 抓取中的行即使关掉抽屉也继续跑，重开抽屉能看到进度（状态来自服务端，不依赖页面）。</p>
+</div>
+<p class="hint">形状已定稿，按这个落代码（后端 API + 抽屉组件 + 门禁脚本）。有异议再单独指某一条。</p>
+
+<script>
+const $  = (s,r=document)=>r.querySelector(s);
+const $$ = (s,r=document)=>[...r.querySelectorAll(s)];
+
+$('#themeBtn').onclick = () => {
+  const el = document.documentElement;
+  el.dataset.theme = el.dataset.theme === 'dark' ? 'light' : 'dark';
+};
+
+$('#openDrawer').onclick = () => { $('#drawer').scrollIntoView({behavior:'smooth',block:'center'}); };
+$('#closeDrawer').onclick = () => { $('#drawer').style.display = 'none'; };
+
+$$('[data-tab]').forEach(btn => btn.onclick = () => {
+  $$('[data-tab]').forEach(b => b.classList.toggle('active', b === btn));
+  const add = btn.dataset.tab === 'add';
+  $('#viewList').hidden = add;
+  $('#viewAdd').hidden = !add;
+});
+
+$$('[data-act="cycle"]').forEach(b => b.onclick = e => {
+  const box = e.target.closest('.qrow').querySelector('.cycle');
+  if (box) box.hidden = !box.hidden;
+});
+
+const flash = (btn, text) => {
+  const old = btn.textContent; btn.textContent = text; btn.disabled = true;
+  setTimeout(() => { btn.textContent = old; btn.disabled = false; }, 1400);
+};
+$$('[data-act="inc"]').forEach(b => b.onclick = () => flash(b, '扫描中…'));
+$$('[data-act="full"]').forEach(b => b.onclick = () => flash(b, '已排队全量抓取…'));
+$$('[data-act="cancel"]').forEach(b => b.onclick = e => {
+  e.target.closest('.qrow').querySelector('.pill').outerHTML =
+    '<span class="pill soft"><i class="dot"></i>已取消</span>';
+  clearInterval(timer);
+});
+$$('[data-act="pause"]').forEach(b => b.onclick = e => {
+  const row = e.target.closest('.qrow');
+  row.querySelector('.pill').outerHTML = '<span class="pill soft"><i class="dot"></i>已暂停</span>';
+});
+$$('[data-act="resume"]').forEach(b => b.onclick = e => {
+  const row = e.target.closest('.qrow');
+  row.querySelector('.pill').outerHTML = '<span class="pill ok"><i class="dot"></i>就绪</span>';
+});
+$$('[data-act="del"]').forEach(b => b.onclick = e => {
+  const row = e.target.closest('.qrow');
+  row.style.transition = 'opacity .25s'; row.style.opacity = '0';
+  setTimeout(() => row.remove(), 260);
+});
+
+let pct = 38, timer = setInterval(() => {
+  pct = Math.min(100, pct + 4);
+  const fetched = Math.round(4078 * pct / 100);
+  const bar = $('#pbar'), text = $('#ptext');
+  if (!bar) return;
+  bar.style.width = pct + '%';
+  text.textContent = pct >= 100
+    ? '已完成 4,078 / 4,078 · 用时 16 秒'
+    : `已抓 ${fetched.toLocaleString()} / 4,078（${pct}%）· 260 条/秒 · 约 ${Math.ceil((100-pct)/40)} 秒`;
+  if (pct >= 100) {
+    clearInterval(timer);
+    const row = bar.closest('.qrow');
+    row.classList.remove('busy');
+    row.querySelector('.pill').outerHTML = '<span class="pill ok"><i class="dot"></i>就绪</span>';
+    row.querySelector('.bar').outerHTML = '<div class="qsub" style="margin-top:6px">一次性语料 · 已就绪，可一键「转为定时」</div>';
+  }
+}, 900);
+
+const TAGS = [
+  {name:'示例标签A', en:'Anal', count:168120, owned:true},
+  {name:'示例标签A后口交', en:'Anal After Blowjob', count:4078, owned:true},
+  {name:'示例标签A转阴道', en:'Anal to Vaginal', count:620},
+  {name:'纯示例标签A', en:'Anal Only', count:1239},
+  {name:'双人示例标签A', en:'Double Anal (DAP)', count:1011},
+  {name:'口交', en:'Blowjob', count:412339},
+  {name:'乳交', en:'Titty Fuck', count:52930, owned:true},
+];
+const resBox = $('#tagRes'), pickBox = $('#pickBox');
+function render(q){
+  const term = (q||'').trim().toLowerCase();
+  const list = TAGS.filter(t => !term || t.name.toLowerCase().includes(term) || t.en.toLowerCase().includes(term));
+  resBox.innerHTML = list.slice(0,6).map(t => `
+    <div class="res" data-i="${TAGS.indexOf(t)}">
+      <div class="grow">
+        <div class="qname" style="font-size:13px">${t.name} <span class="qsub">${t.en}</span></div>
+        <div class="qsub">${t.count.toLocaleString()} 个场景${t.owned ? ' · 已有语料' : ''}</div>
+      </div>
+      ${t.owned ? '<span class="pill soft">已配置</span>' : '<span class="pill soft">可抓取</span>'}
+    </div>`).join('') || '<div class="hint">没找到，换个词试试（支持中文/英文/别名）</div>';
+  $$('.res', resBox).forEach(el => el.onclick = () => {
+    $$('.res', resBox).forEach(x => x.classList.toggle('sel', x === el));
+    pickBox.hidden = false;
+  });
+  pickBox.hidden = true;
+}
+$('#tagQ').oninput = e => render(e.target.value);
+render('');
+
+$('#addSched').onclick = () => { pickBox.innerHTML = '<div class="pill ok" style="margin-top:6px"><i class="dot"></i>已加入定时抓取，开始全量抓取…</div>'; };
+$('#addOnce').onclick = () => { pickBox.innerHTML = '<div class="pill warn" style="margin-top:6px"><i class="dot"></i>一次性抓取已开始（不加入定时）</div>'; };
+</script>
+</body>
+</html>

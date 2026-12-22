@@ -1,0 +1,414 @@
+/* StashDB 筛选控件的共用件（浏览页 / 演员详情 / 场景详情 三处同一套）。
+   为什么单独成文件：三处的「排序轨道 + 筛选开关 + 已选条件 chip + 面板 + 应用条」
+   是分三次加的，各写了一套 10/11/12px 的胶囊（`.sdb-pick` / `.sdb-tag-chip` /
+   `.sdb-fav-chip` / `.sdb-pfilter-chip` / `.sdb-scn-tag`），并排放着像三个板块。
+   现在统一成 `.sdb-fcard / .sdb-fbar / .sdb-fchips / .sdb-fpanel` 四个骨架 + 一种 chip。
+
+   只消费语义令牌，深色主题自动生效；不定义 `:root`、不写裸元素选择器。 */
+
+/* ---------------------------------------------------------------- 筛选卡骨架 */
+
+/* 外层仍是 `.card`（12px 圆角 + 卡片底色 + 阴影），这里只管内部行的上下排布。
+   不要加 overflow: hidden：标签选择器的下拉是 absolute，会被裁掉。 */
+.sdb-fcard {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* 工具条一行：排序 / 搜索 / 开关，桌面一行，窄屏各自换行 */
+.sdb-fbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px;
+}
+
+/* 行与行之间只用一条 1px 线分节，不另套卡片 */
+.sdb-fbar + .sdb-fchips,
+.sdb-fbar + .sdb-fpanel,
+.sdb-fchips + .sdb-fchips,
+.sdb-fchips + .sdb-fpanel {
+  border-top: 1px solid var(--border);
+}
+
+/* 行首小标签（「排序」「已选」「标签 · 8」）：与表单 `.field > label` 同字号 */
+.sdb-flabel {
+  flex: none;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+/* 页签组塞进工具条：去掉 `.tabs` 的 18px 底距，允许换行（横滚会把方向键藏起来） */
+.sdb-fbar .tabs {
+  flex-wrap: wrap;
+  margin-bottom: 0;
+}
+
+/* 右侧动作区：筛选开关 / 清空 / 应用，统一靠右 */
+.sdb-fend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  min-width: 0;
+}
+
+/* 说明性小字（排序为什么不可用、拉全量会不会慢）：一行放不下就整行换行 */
+.sdb-fnote {
+  color: var(--fg-faint);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* ---------------------------------------------------------------- 已选条件行 */
+
+.sdb-fchips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 14px;
+}
+
+.sdb-fmuted {
+  color: var(--fg-faint);
+  font-size: 11px;
+}
+
+/* ---------------------------------------------------------------- 面板 */
+
+/* 字段网格用全局 `.form-grid` + `.field`（与设置页同款），这里只给内外边距 */
+.sdb-fpanel {
+  min-width: 0;
+  padding: 16px 14px;
+}
+
+.sdb-fpanel .form-grid {
+  gap: 16px 20px;
+}
+
+/* 底部应用条：左说明、右动作（`.form-foot` 的版式），面板高时吸在面板底部 */
+.sdb-ffoot {
+  margin-top: 16px;
+  padding-top: 12px;
+}
+
+.sdb-ffoot > small {
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.sdb-ffoot .actions {
+  flex: none;
+}
+
+/* ---------------------------------------------------------------- chip（一种） */
+
+/* 已选条件 / 可选标签 / 网络，一律用这一颗。
+   双类名（`.sdb-chip.sdb-chip`）是故意的：全局按钮基线是
+   `button:not(...)`（0,1,1），单类名压不过它，`<button class="sdb-chip">`
+   会被撑成 36px 方角按钮。 */
+.sdb-chip.sdb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 280px;
+  min-height: 28px;
+  padding: 3px 4px 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--fg);
+  background: var(--surface-2);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+/* 不可移除的 chip（可选标签 / 网络 / 收藏）：不留 ✕ 的位置 */
+.sdb-chip.sdb-chip.is-plain {
+  padding: 3px 10px;
+}
+
+/* 选中态用实心主色：与「当前页码」「主按钮」同一档，矩形 chip 上一眼能分辨
+   （浅底描边版在 28px 高的小块上太弱，实测看不出来选没选）。 */
+.sdb-chip.sdb-chip.is-on {
+  color: var(--primary-fg);
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+.sdb-chip.sdb-chip:hover {
+  border-color: var(--border-strong);
+}
+
+.sdb-chip.sdb-chip.is-plain:hover {
+  color: var(--primary-soft-fg);
+  border-color: var(--primary);
+}
+
+.sdb-chip.sdb-chip.is-on:hover {
+  color: var(--primary-fg);
+  border-color: var(--primary-hover);
+  background: var(--primary-hover);
+}
+
+.sdb-chip.sdb-chip:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+/* chip 内的三档小字：种类（标签/工作室）、计数（部数）、星级 */
+.sdb-chip .sdb-chip-k {
+  flex: none;
+  color: var(--fg-faint);
+  font-size: 10px;
+  font-weight: 550;
+}
+
+.sdb-chip .sdb-chip-n {
+  flex: none;
+  color: var(--fg-faint);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sdb-chip.is-on .sdb-chip-k,
+.sdb-chip.is-on .sdb-chip-n {
+  color: var(--primary-fg);
+  opacity: .8;
+}
+
+.sdb-chip.is-on .sdb-chip-star { color: var(--primary-fg); }
+
+.sdb-chip .sdb-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sdb-chip .sdb-chip-star {
+  flex: none;
+  color: var(--warn);
+}
+
+/* chip 上的移除键：20px 见方，悬停转危险色 */
+.sdb-chip .sdb-chip-x {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--fg-muted);
+  background: transparent;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.sdb-chip .sdb-chip-x:hover {
+  color: var(--bad);
+  background: var(--bad-soft);
+}
+
+/* 实心选中态上的 ✕ 必须换前景色，否则 fg-muted 压在 primary 底上基本看不见 */
+.sdb-chip.is-on .sdb-chip-x {
+  color: var(--primary-fg);
+  opacity: .8;
+}
+
+.sdb-chip.is-on .sdb-chip-x:hover {
+  color: var(--bad);
+  background: rgba(255, 255, 255, .9);
+  opacity: 1;
+}
+
+/* 可拆 chip（收藏标签 / 已选标签）：chip 主体是按钮（点击应用/取消条件），
+   尾部另有动作键（✕ 移除 / ☆ 收藏）。主体按钮必须在这里定样式，否则会被
+   全局 `button:not(...)` 基线撑成 36px 方角块。 */
+.sdb-chip.sdb-chip-split {
+  padding-left: 5px;
+}
+
+.sdb-chip .sdb-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-weight: inherit;
+  cursor: pointer;
+}
+
+.sdb-chip .sdb-chip-main:hover {
+  color: var(--primary-soft-fg);
+}
+
+.sdb-chip.is-on .sdb-chip-main:hover {
+  color: var(--primary-fg);
+}
+
+.sdb-chip .sdb-chip-main:focus-visible,
+.sdb-chip .sdb-chip-fav:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+/* chip 上的收藏键：未收藏是淡色描边星，收藏后转暖色实星（同一颗键负责收藏/取消） */
+.sdb-chip .sdb-chip-fav {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--fg-faint);
+  background: transparent;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.sdb-chip .sdb-chip-fav:hover {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.sdb-chip .sdb-chip-fav.is-fav {
+  color: var(--warn);
+}
+
+/* 选中态 chip 是实心主色底，星键跟着转主色前景，暖色星在上面会糊 */
+.sdb-chip.is-on .sdb-chip-fav {
+  color: var(--primary-fg);
+  opacity: .8;
+}
+
+.sdb-chip.is-on .sdb-chip-fav.is-fav {
+  opacity: 1;
+}
+
+.sdb-chip.is-on .sdb-chip-fav:hover {
+  background: rgba(255, 255, 255, .16);
+}
+
+/* ---------------------------------------------------------------- 筛选开关 */
+
+/* 与 `sdb-filter-btn` 同款：有生效条件时变主色，未应用改动时右上角一颗圆点 */
+.sdb-fbtn.is-on {
+  color: var(--primary-soft-fg);
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.sdb-dirty-dot {
+  width: 7px;
+  height: 7px;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: var(--warn);
+  box-shadow: 0 0 0 2px var(--surface);
+}
+
+/* ---------------------------------------------------------------- 窄屏 */
+
+@media (max-width: 640px) {
+  .sdb-fbar {
+    gap: 8px;
+    padding: 10px;
+  }
+
+  /* 行首标签省掉：控件本身占满一行时，「排序」两个字只挤掉页签的位置 */
+  .sdb-fbar > .sdb-flabel {
+    display: none;
+  }
+
+  .sdb-fbar .tabs {
+    flex: 1 1 100%;
+    gap: 2px;
+  }
+
+  .sdb-fbar .tab {
+    flex: 1 1 auto;
+    justify-content: center;
+    min-height: 40px;
+    padding: 6px 8px;
+  }
+
+  .sdb-fend {
+    flex: 1 1 100%;
+  }
+
+  .sdb-fend .btn {
+    flex: 1 1 0;
+    justify-content: center;
+    min-height: 40px;
+  }
+
+  .sdb-fchips {
+    padding: 9px 10px;
+  }
+
+  .sdb-chip.sdb-chip {
+    max-width: 100%;
+    min-height: 34px;
+  }
+
+  .sdb-chip .sdb-chip-x {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+  }
+
+  .sdb-chip .sdb-chip-fav {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+    font-size: 14px;
+  }
+
+  .sdb-fpanel {
+    padding: 12px 10px;
+  }
+
+  .sdb-fpanel .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sdb-ffoot {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sdb-ffoot .actions {
+    width: 100%;
+  }
+
+  .sdb-ffoot .actions .btn {
+    flex: 1 1 0;
+    justify-content: center;
+    min-height: 40px;
+  }
+}

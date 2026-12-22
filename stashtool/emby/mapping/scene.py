@@ -16,6 +16,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from .. import media_source as media_source_builder
 from .. import runtime
 from .genre import compute_genres
 from ..util.series import parse_episode
@@ -172,14 +173,14 @@ def build_external_urls(
     remaining free-form URLs sorted by URL. Deduplicated.
     """
     stash_base = (getattr(runtime, "STASH_URL", "") or "").rstrip("/")
+    if not stash_base:
+        stash_base = "http://stash.local:9999"
     out: List[Dict[str, str]] = []
     seen = set()
 
-    # 没配置 STASH_URL 就不给本地链接（以前这里写死了一个内网地址）
-    if stash_base:
-        local = f"{stash_base}/{kind}s/{numeric_id}"
-        out.append({"Name": "本地 Stash", "Url": local})
-        seen.add(local)
+    local = f"{stash_base}/{kind}s/{numeric_id}"
+    out.append({"Name": "本地 Stash", "Url": local})
+    seen.add(local)
 
     for entry in stash_ids or []:
         if not isinstance(entry, dict):
@@ -642,23 +643,10 @@ def format_jellyfin_item(
 
         item["HasSubtitles"] = len(captions) > 0
 
-        media_source = {
-            "Id": item_id,
-            "Name": title,
-            "Path": path,
-            "Protocol": "File",
-            "Type": "Default",
-            "Container": container,
-            "RunTimeTicks": int(duration * 10000000) if duration else 0,
-            "Size": int(file_size) if file_size else 0,
-            "Bitrate": bit_rate if bit_rate else 0,
-            "SupportsDirectPlay": True,
-            "SupportsDirectStream": True,
-            "SupportsTranscoding": False,
-            "MediaStreams": media_streams,
-            "DefaultAudioStreamIndex": 1,
-            "DefaultSubtitleStreamIndex": -1,
-        }
+        media_source = media_source_builder.scene_media_source(
+            item_id=item_id, name=title, path=path, container=container,
+            duration=duration, size=file_size, bitrate=bit_rate,
+            media_streams=media_streams, detail=True)
 
         item["MediaSources"] = [media_source]
         # Web client's playbackManager reads MediaStreams / VideoType /

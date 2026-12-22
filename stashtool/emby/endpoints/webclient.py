@@ -21,6 +21,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
+from ..request_params import settings_of
 
 from .. import runtime
 
@@ -32,30 +33,6 @@ router = APIRouter()
 WEB_ROOT = Path(__file__).resolve().parents[2] / "webclient"
 
 DEFAULT_NAME = "Stash 媒体服务器"
-THEME_COLOR = "#b9803f"
-
-# 上游 bundle 里的运行时补丁：本地只发字节，不落盘改文件。
-# `home/hometab.js` 会给分区列表插一条「Discover Emby Premiere」推广位，
-# 自建服务器没有这项，直接把它从源码里摘掉（CSS 藏不掉，区块是 JS 生成的）。
-_ASSET_PATCHES = {
-    "home/hometab.js": [
-        (re.compile(r'sections\.splice\(\s*Math\.min\(1,\s*sections\.length\),\s*0,'
-                    r'\s*\{Id:"appinfo"[^{}]*\}\s*\),\s*'),
-         ""),
-    ],
-}
-
-# 与品牌无关、纯行为修补（按字节替换，同样不落盘改文件）。命中即回 no-cache。
-_RAW_PATCHES = {
-    # 302 直通网盘直链时，播放器对「非远端」MediaSource 会给 <video> 设
-    # crossOrigin="anonymous"，视频请求变成 CORS 请求；网盘直链不回
-    # Access-Control-Allow-Origin 就整段播不了（网页端表现为一直转圈/没有兼容的流）。
-    # 改成永远 null = 普通媒体请求，跨域 302 能播。同一处补丁见 MediaWarp
-    # （internal/handler/emby.go 的 ModifyBaseHtmlPlayer）。
-    "modules/htmlvideoplayer/basehtmlplayer.js": [
-        (b'mediaSource.IsRemote&&"DirectPlay"===playMethod?null:"anonymous"', b"null"),
-    ],
-}
 
 # 静态资源的 Content-Type（mimetypes 对 .mjs/.webmanifest 可能给错）
 _CTYPE = {
@@ -68,6 +45,27 @@ _CTYPE = {
     ".svg": "image/svg+xml",
     ".woff2": "font/woff2",
 }
+
+# 按资源路径的运行时补丁（bytes 逐段替换，**不改盘上文件**：发布版网页端是使用者
+# 从自己的 Emby 抽出来的，只有这层能保证拿到同一份行为）。
+_ASSET_PATCHES = {
+    # 302 直通网盘直链：Emby 播放器对「非远端」MediaSource 会给 <video> 设
+    # crossOrigin="anonymous"，视频请求变成 CORS 请求；网盘直链不回
+    # Access-Control-Allow-Origin 时整段播不了（网页端表现为一直转圈/没有兼容的流）。
+    # 改成永远 null = 普通媒体请求，跨域 302 能播。
+    # 同一处补丁见 MediaWarp（internal/handler/emby.go 的 ModifyBaseHtmlPlayer）。
+    "modules/htmlvideoplayer/basehtmlplayer.js": [
+        (b'mediaSource.IsRemote&&"DirectPlay"===playMethod?null:"anonymous"', b"null"),
+    ],
+}
+
+
+def _patch_asset(asset: str, body: bytes) -> bytes:
+    for old, new in _ASSET_PATCHES.get(asset.lstrip("/"), ()):  # 命中才替换
+        if old in body:
+            body = body.replace(old, new)
+    return body
+
 
 
 LANDING = """<!DOCTYPE html>
@@ -84,19 +82,14 @@ LANDING = """<!DOCTYPE html>
 </style></head><body><main>
 <h1>{name}</h1>
 <p>网页客户端没有接上：本地 <code>webclient/</code> 目录缺失或读不出来。</p>
-<p>本仓库**不分发** Emby 的网页客户端（那部分代码属于 Emby 服务端，不能随本仓库再发布）。
-   用你自己的 Emby 抽取一份即可：</p>
-<p><code>python3 scripts/fetch_webclient.py --source http://127.0.0.1:8096</code></p>
+<p>把 Emby 的 <code>/web</code> 目录放到 <code>stashtool/webclient/</code> 即可
+   （本服务只从本地发网页端，特意不再回落到上游 Emby）。</p>
 <p>客户端（Yamby / Infuse / SenPlayer）不受影响，直接连本机 Emby 端口即可。</p>
 </main></body></html>"""
 
 
-def _settings(request: Request):
-    return request.app.state.settings
-
-
 def _brand(request: Request) -> bool:
-    raw = _settings(request).get("EMBY_WEB_BRANDING")
+    raw = settings_of(request).get("EMBY_WEB_BRANDING")
     return raw is None or bool(raw)
 
 
@@ -115,35 +108,27 @@ def _local_file(rel: str) -> Optional[Path]:
 
 
 def _rewrite_index(request: Request, raw: bytes) -> bytes:
-    """换站点名 / 主题色 + 按需插主题样式表，**不动 HTML 结构**。
+    """换站点名 + 按需插主题样式表，**不动 HTML 结构**。
 
-    上游 index.html 里的站点名是上一个服务器的名字（抽取时是哪台就是哪台），
-    所以这里按标签整体替换，不假设具体字符串。结构一改就会踩上游 dashboard.js
+    上游 sjp 改的正是这几处（实测差异）：`<title>`、`<meta name="description">`、
+    `<meta name="application-name">`、`<meta property="og:title">`、
+    `<meta property="og:site_name">`。结构一改就会踩上游 dashboard.js
     对 `.swaggerLink` 没判空的坑（整块初始化中断）。
     """
-    name = str(_settings(request).get("SERVER_NAME") or "").strip()
-    culture = str(_settings(request).get("EMBY_WEB_CULTURE") or "zh-CN").strip()
+    name = str(settings_of(request).get("SERVER_NAME") or "").strip()
+    culture = str(settings_of(request).get("EMBY_WEB_CULTURE") or "zh-CN").strip()
     try:
         text = raw.decode("utf-8-sig")
     except Exception:  # noqa: BLE001
         return raw
-    if _brand(request):
-        # 主题色（上游是 Emby 绿）
-        text = re.sub(r'(<meta\s+name="theme-color"\s+content=")[^"]*(")',
-                      lambda m: m.group(1) + THEME_COLOR + m.group(2), text,
-                      count=1, flags=re.I)
-        text = text.replace('content="Energize your media."', 'content="个人媒体库"')
     if name:
-        text = re.sub(r"<title>.*?</title>", lambda m: f"<title>{name}</title>", text,
-                      count=1, flags=re.S | re.I)
+        text = text.replace(f"<title>{DEFAULT_NAME}</title>", f"<title>{name}</title>")
         for attr in ("description", "application-name"):
-            text = re.sub(rf'(<meta\s+name="{attr}"\s+content=")[^"]*(")',
-                          lambda m: m.group(1) + name + m.group(2), text,
-                          count=1, flags=re.I)
+            text = text.replace(f'<meta name="{attr}" content="{DEFAULT_NAME}">',
+                                f'<meta name="{attr}" content="{name}">')
         for prop in ("og:title", "og:site_name"):
-            text = re.sub(rf'(<meta\s+property="{prop}"\s+content=")[^"]*(")',
-                          lambda m: m.group(1) + name + m.group(2), text,
-                          count=1, flags=re.I)
+            text = text.replace(f'<meta property="{prop}" content="{DEFAULT_NAME}">',
+                                f'<meta property="{prop}" content="{name}">')
     if culture:
         text = re.sub(r'data-culture="[^"]*"', f'data-culture="{culture}"', text, count=1)
         text = re.sub(r'<html([^>]*?)lang="[^"]*"', r'<html\1lang="%s"' % culture.split("-")[0],
@@ -171,7 +156,7 @@ async def web_index(request: Request):
                             headers={"Cache-Control": "no-cache"})
         except OSError as exc:
             log.warning("local webclient index unreadable: %s", exc)
-    name = str(_settings(request).get("SERVER_NAME") or DEFAULT_NAME)
+    name = str(settings_of(request).get("SERVER_NAME") or DEFAULT_NAME)
     return Response(content=LANDING.format(name=name),
                     media_type="text/html; charset=utf-8",
                     headers={"Cache-Control": "no-cache"})
@@ -179,7 +164,7 @@ async def web_index(request: Request):
 
 def _manifest_dict(request: Request, raw: bytes) -> Optional[dict]:
     """manifest 只换站点名，其余键原样保留（icons/display_override 由上游带）。"""
-    name = str(_settings(request).get("SERVER_NAME") or DEFAULT_NAME)
+    name = str(settings_of(request).get("SERVER_NAME") or DEFAULT_NAME)
     try:
         import json as _json
         data = _json.loads(raw.decode("utf-8-sig"))
@@ -189,10 +174,6 @@ def _manifest_dict(request: Request, raw: bytes) -> Optional[dict]:
     if isinstance(data, dict):
         data["name"] = name
         data["short_name"] = name
-        data["start_url"] = "/web/index.html"
-        data["theme_color"] = THEME_COLOR
-        # Emby 的清单带 related_applications，自建服务器不需要（也没有那个应用）
-        data.pop("related_applications", None)
         return data
     return None
 
@@ -208,14 +189,14 @@ async def web_manifest(request: Request):
                 return JSONResponse(data, media_type="application/manifest+json")
         except OSError as exc:
             log.warning("local manifest unreadable: %s", exc)
-    name = str(_settings(request).get("SERVER_NAME") or DEFAULT_NAME)
+    name = str(settings_of(request).get("SERVER_NAME") or DEFAULT_NAME)
     # 没有 manifest 文件：给一份与 Emby 4.10 同键集的兜底（含 display_override）
     base = {
         "name": name,
         "short_name": name,
         "start_url": "/web/index.html",
         "description": "Personal Media Server.",
-        "lang": str(_settings(request).get("EMBY_WEB_CULTURE") or "zh-CN"),
+        "lang": str(settings_of(request).get("EMBY_WEB_CULTURE") or "zh-CN"),
         "icons": [],
         "display_override": ["standalone", "minimal-ui"],
         "display": "standalone",
@@ -295,24 +276,15 @@ async def web_asset(asset: str, request: Request):
         log.debug("local asset %s unreadable: %s", asset, exc)
         return Response("Not Found", status_code=404,
                         media_type="text/plain; charset=utf-8")
-    patches = _ASSET_PATCHES.get(asset.replace("\\", "/"))
-    if patches and _brand(request):
-        try:
-            text = body.decode("utf-8-sig")
-            for pattern, repl in patches:
-                text = pattern.sub(repl, text)
-            body = text.encode("utf-8")
-        except UnicodeDecodeError:
-            pass
-    raw = _RAW_PATCHES.get(asset.replace("\\", "/"))
-    if raw:
-        for old, new in raw:
-            body = body.replace(old, new)
     ctype = _CTYPE.get(local.suffix.lower()) or mimetypes.guess_type(local.name)[0] \
         or "application/octet-stream"
-    cache = "no-cache" if (patches or raw) else "public, max-age=86400"
+    patched = _patch_asset(asset, body)
+    if patched is not body:
+        # 补丁过的资源不许长缓存，否则换了补丁浏览器还吃旧文件（这类文件都很小）
+        return Response(content=patched, media_type=ctype,
+                        headers={"Cache-Control": "no-cache"})
     return Response(content=body, media_type=ctype,
-                    headers={"Cache-Control": cache})
+                    headers={"Cache-Control": "public, max-age=86400"})
 
 
 @router.get("/Branding/Splashscreen")

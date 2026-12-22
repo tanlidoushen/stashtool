@@ -6,6 +6,7 @@ import AppIcon from './AppIcon.vue'
 import CollapsibleCard from './CollapsibleCard.vue'
 import ClientProfilesEditor from './ClientProfilesEditor.vue'
 import CustomLibrariesEditor from './CustomLibrariesEditor.vue'
+import DownloadFlowRulesEditor from './DownloadFlowRulesEditor.vue'
 import OrderList from './OrderList.vue'
 
 const props = defineProps({
@@ -42,7 +43,8 @@ async function loadCatalog() {
 }
 
 function normalise(field, value) {
-  if (field.key === 'CUSTOM_LIBRARIES' || field.key === 'EMBY_CLIENT_PROFILES') {
+  if (field.key === 'CUSTOM_LIBRARIES' || field.key === 'EMBY_CLIENT_PROFILES'
+      || field.key === 'DOWNLOAD_ROUTE_RULES' || field.key === 'DOWNLOAD_CLASSIFY_RULES') {
     return Array.isArray(value) ? value : []
   }
   if (field.type === 'json') return JSON.stringify(value ?? (Array.isArray(field.default) ? [] : {}), null, 2)
@@ -51,7 +53,8 @@ function normalise(field, value) {
   return value
 }
 function toPayload(field, value) {
-  if (field.key === 'CUSTOM_LIBRARIES' || field.key === 'EMBY_CLIENT_PROFILES') return value
+  if (field.key === 'CUSTOM_LIBRARIES' || field.key === 'EMBY_CLIENT_PROFILES'
+      || field.key === 'DOWNLOAD_ROUTE_RULES' || field.key === 'DOWNLOAD_CLASSIFY_RULES') return value
   if (field.type === 'json') return JSON.parse(value || 'null')
   if (field.type === 'tags') return String(value).split(',').map(s => s.trim()).filter(Boolean)
   if (field.type === 'order') return String(value).split('\n').map(s => s.trim()).filter(Boolean)
@@ -174,10 +177,14 @@ onMounted(() => { loadCatalog(); load() })
           <div class="setting-control">
             <CustomLibrariesEditor v-if="field.key === 'CUSTOM_LIBRARIES'" v-model="values[field.key]" @refresh="reloadLibraries" />
             <ClientProfilesEditor v-else-if="field.key === 'EMBY_CLIENT_PROFILES'" v-model="values[field.key]" />
+            <DownloadFlowRulesEditor v-else-if="field.key === 'DOWNLOAD_ROUTE_RULES'" v-model="values[field.key]" mode="route" />
+            <DownloadFlowRulesEditor v-else-if="field.key === 'DOWNLOAD_CLASSIFY_RULES'" v-model="values[field.key]" mode="classify" />
             <OrderList v-else-if="field.type === 'order'" :model-value="values[field.key] || ''"
                        :catalog="catalog" @update:model-value="values[field.key] = $event" />
             <textarea v-else-if="field.type === 'json'" :id="`${group}-${field.key}`"
                       v-model="values[field.key]" rows="7" spellcheck="false" />
+            <textarea v-else-if="field.type === 'textarea'" :id="`${group}-${field.key}`"
+                      v-model="values[field.key]" rows="12" spellcheck="false" />
             <select v-else-if="field.type === 'select'" :id="`${group}-${field.key}`" v-model="values[field.key]">
               <option v-for="choice in field.choices" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
             </select>
@@ -200,6 +207,7 @@ onMounted(() => { loadCatalog(); load() })
             <div class="setting-copy"><strong><label :for="`${group}-${field.key}`">{{ field.label }}</label></strong><small v-if="field.help">{{ field.help }}</small></div>
             <div class="setting-control">
               <textarea v-if="field.type === 'json'" :id="`${group}-${field.key}`" v-model="values[field.key]" rows="5" />
+              <textarea v-else-if="field.type === 'textarea'" :id="`${group}-${field.key}`" v-model="values[field.key]" rows="5" spellcheck="false" />
               <input v-else-if="field.type === 'int'" :id="`${group}-${field.key}`" v-model.number="values[field.key]" type="number" />
               <input v-else :id="`${group}-${field.key}`" v-model="values[field.key]" type="text" />
             </div>

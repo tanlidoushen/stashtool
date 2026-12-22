@@ -35,6 +35,8 @@ html {
   --ok-soft: #e9f4ed;
   --warn-soft: #fbf1df;
   --bad-soft: #faecea;
+  --info: #3f6f8f;
+  --info-soft: #e8f1f6;
   --sidebar-bg: #201d1a;
   --sidebar-surface: #2a2521;
   --sidebar-fg: #e9e3dc;
@@ -75,6 +77,8 @@ html[data-theme="dark"] {
   --ok-soft: #21372a;
   --warn-soft: #3c3020;
   --bad-soft: #412523;
+  --info: #8fb8d4;
+  --info-soft: #1f2f3a;
   --sidebar-bg: #12100e;
   --sidebar-surface: #211c18;
   --sidebar-fg: #e9e3dc;
@@ -113,6 +117,8 @@ a { color: var(--link); }
 .hidden { display: none !important; }
 .muted { color: var(--fg-muted); }
 .faint { color: var(--fg-faint); }
+/* 数字等宽对齐（计数 / 进度 / 时间列）：全局工具类，别再在页面里各自写 font-variant-numeric */
+.num { font-variant-numeric: tabular-nums; }
 .small { font-size: 12px; }
 .error { color: var(--bad); }
 .right { text-align: right; }
@@ -166,6 +172,18 @@ a { color: var(--link); }
 }
 .nav-item:hover { background: var(--sidebar-surface); }
 .nav-item.active { color: var(--sidebar-active-fg); background: var(--sidebar-active-bg); font-weight: 600; }
+
+/* 桌面端侧边栏折叠：只留图标（顶部 topbar 的 ☰ 切换，状态存 localStorage） */
+.shell.nav-collapsed { grid-template-columns: 72px minmax(0, 1fr); }
+.shell.nav-collapsed .sidebar { align-items: center; padding-left: 10px; padding-right: 10px; }
+.shell.nav-collapsed .brand { justify-content: center; padding: 0 0 18px; }
+.shell.nav-collapsed .brand > div { display: none; }
+.shell.nav-collapsed .main-nav { width: 100%; }
+.shell.nav-collapsed .nav-label { display: none; }
+.shell.nav-collapsed .nav-item { justify-content: center; gap: 0; padding: 10px 0; }
+.shell.nav-collapsed .nav-item .nav-text { display: none; }
+.shell.nav-collapsed .side-foot { display: none; }
+.shell.nav-collapsed .main { min-width: 0; }
 .side-foot { margin-top: 16px; padding: 13px 12px 10px; border: 1px solid rgba(255, 255, 255, .08); border-radius: 11px; background: rgba(255, 255, 255, .025); }
 .system-status { display: flex; align-items: center; gap: 10px; }
 .system-status strong { display: block; font-size: 12px; font-weight: 550; }
@@ -300,6 +318,9 @@ select { appearance: auto; }
 .badge.ok, .pill.ok { color: var(--ok); background: var(--ok-soft); }
 .badge.warn, .pill.warn { color: var(--warn); background: var(--warn-soft); }
 .badge.bad, .pill.bad { color: var(--bad); background: var(--bad-soft); }
+.badge.info, .pill.info { color: var(--info); background: var(--info-soft); }
+/* 中性态（soft / muted）：与默认 pill 同色，显式写出来是为了让 tone 名字都有对应规则 */
+.badge.soft, .pill.soft, .badge.muted, .pill.muted { color: var(--fg-muted); background: var(--surface-3); }
 .banner { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 14px; padding: 10px 13px; border-radius: 9px; font-size: 12px; }
 .banner.ok { color: var(--ok); background: var(--ok-soft); }
 .banner.bad { color: var(--bad); background: var(--bad-soft); }
@@ -654,6 +675,13 @@ tr:last-child td { border-bottom: 0; }
   .savebar .btn { padding-inline: 10px; }
   .inline-limit { align-items: flex-start; flex-direction: column; }
   .inline-limit input { max-width: none; }
+  /* 公共模式：说明文字与控制项竖排。原来「预览源」那行左边是说明、右边是 210px 的 select，
+     390px 下文字被挤成一列、select 还顶出卡片（2026-12 用户反馈「凸出来了」）。 */
+  .public-protection { gap: 18px; }
+  .public-option { align-items: stretch; flex-direction: column; gap: 10px; }
+  .public-option > div { min-width: 0; }
+  .public-option .switch-row { justify-content: flex-start; }
+  .public-protection .public-option .switch-row select { width: 100%; min-width: 0; }
   .diag-row { align-items: flex-start; flex-wrap: wrap; }
   .diag-row small { width: 100%; margin-left: 29px; text-align: left; }
   .log-toolbar { align-items: stretch; flex-direction: column; }

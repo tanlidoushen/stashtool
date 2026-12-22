@@ -9,12 +9,20 @@ import { NAV, navItems } from './nav'
 import { currentRoute, push, route, settingsPath, startRouter } from './router'
 import { GATEWAY_TABS } from './routes.meta'
 import { loadAll, saveToken, store } from './store'
+import { usePublicMask } from './stashdb/publicMask'
 
 const { isCompact } = useViewport()
 const { resolved: themeResolved, toggle: toggleTheme } = useTheme()
 
 const tokenInput = ref('')
-const navOpen = ref(false)
+const navOpen = ref(false)                       // 手机端抽屉
+// 桌面端侧边栏折叠（图标模式）：按设备记住，刷新后保持
+const NAV_COLLAPSE_KEY = 'stash_nav_collapsed'
+const navCollapsed = ref(localStorage.getItem(NAV_COLLAPSE_KEY) === '1')
+function toggleNavCollapsed() {
+  navCollapsed.value = !navCollapsed.value
+  try { localStorage.setItem(NAV_COLLAPSE_KEY, navCollapsed.value ? '1' : '0') } catch { /* 隐私模式忽略 */ }
+}
 const paletteOpen = ref(false)
 const commandQuery = ref('')
 const commandIndex = ref(0)
@@ -23,6 +31,24 @@ const commandInput = ref(null)
 const page = computed(() => currentRoute.value)
 const pageTitle = computed(() => route.meta?.title || '概览')
 const pageSection = computed(() => route.meta?.group === '系统' ? '系统' : '工作区')
+
+// 侧栏高亮：详情页 / 语料页这类隐藏子路由没有自己的导航项，按 path 前缀归属到父导航
+// （取最长前缀，避免 /scrape 把 /scrape/duplicates 一起点亮）。
+const activeNavId = computed(() => {
+  const items = navItems()
+  const exact = items.find(item => item.id === route.name)
+  if (exact) return exact.id
+  const path = String(route.path || '')
+  let hit = ''
+  let hitLen = -1
+  for (const item of items) {
+    const base = String(item.path || '')
+    if (!base || base === '/') continue
+    if (path !== base && !path.startsWith(`${base}/`)) continue
+    if (base.length > hitLen) { hit = item.id; hitLen = base.length }
+  }
+  return hit
+})
 
 const commands = computed(() => {
   const base = navItems().map(item => ({
@@ -124,7 +150,10 @@ onMounted(async () => {
   window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('keydown', onGlobalKeydown)
 })
+const stopPublicMask = usePublicMask()
+
 onUnmounted(() => {
+  stopPublicMask()
   unbindScroll?.()
   window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('keydown', onGlobalKeydown)
@@ -138,7 +167,7 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('mess
 </script>
 
 <template>
-  <div :class="['shell', { compact: isCompact }]">
+  <div :class="['shell', { compact: isCompact, 'nav-collapsed': navCollapsed && !isCompact }]">
     <button v-if="isCompact && navOpen" class="nav-mask" aria-label="关闭导航" @click="navOpen = false" />
 
     <aside :class="['sidebar', { open: navOpen }]">
@@ -154,9 +183,10 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('mess
         <template v-for="block in NAV" :key="block.header">
           <p class="nav-label">{{ block.header === '总览' ? '工作区' : block.header }}</p>
           <button v-for="item in block.items" :key="item.id" class="nav-item"
-                  :class="{ active: route.name === item.id }" @click="go(item)">
+                  :class="{ active: activeNavId === item.id }" :title="item.name"
+                  :aria-label="item.name" @click="go(item)">
             <AppIcon :name="item.icon" :size="18" />
-            <span>{{ item.name }}</span>
+            <span class="nav-text">{{ item.name }}</span>
           </button>
         </template>
       </nav>
@@ -177,6 +207,13 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('mess
       <header class="topbar">
         <button v-if="isCompact" class="icon-btn mobile-menu" aria-label="打开导航" @click="navOpen = true">
           <AppIcon name="menu" :size="20" />
+        </button>
+        <button v-else class="icon-btn nav-toggle"
+                :aria-label="navCollapsed ? '展开侧边栏' : '收起侧边栏'"
+                :aria-expanded="!navCollapsed"
+                :title="navCollapsed ? '展开侧边栏' : '收起侧边栏'"
+                @click="toggleNavCollapsed">
+          <AppIcon name="menu" :size="19" />
         </button>
         <div class="crumb"><span>{{ pageSection }}</span><span class="crumb-separator">/</span><strong>{{ pageTitle }}</strong></div>
         <div class="top-actions">

@@ -8,10 +8,11 @@
 """
 from __future__ import annotations
 
-import json
 import os
 import time
 from typing import Any, Dict, List, Optional
+
+from ..config_io import atomic_write, load_json
 
 STORE_NAME = "customcssjs.json"
 
@@ -23,13 +24,7 @@ def store_path(config_dir: str) -> str:
 def load(config_dir: str) -> Dict[str, List[Dict[str, Any]]]:
     """读取存储；文件缺失/损坏都返回空结构（不让页面 500）。"""
     path = store_path(config_dir)
-    data: Dict[str, Any] = {}
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except Exception:
-            data = {}
+    data = load_json(path, dict)
     if not isinstance(data, dict):
         data = {}
     return {
@@ -44,11 +39,7 @@ def save(config_dir: str, data: Any) -> Dict[str, List[Dict[str, Any]]]:
     css = [e for e in ((data or {}).get("customcss") or []) if isinstance(e, dict)]
     cleaned = {"customjs": [_clean(e) for e in js], "customcss": [_clean(e) for e in css]}
     path = store_path(config_dir)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(cleaned, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    atomic_write(path, cleaned, indent=1)
     return cleaned
 
 

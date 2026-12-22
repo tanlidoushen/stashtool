@@ -8,7 +8,7 @@
                  "value": {"items": [{"id": "189", "label": "180°视角"}],
                            "depth": 0, "excluded": []}},
         "is_missing": {"modifier": "EQUALS", "value": "cover"},
-        "path": {"modifier": "EXCLUDES", "value": "/mnt/private"}}
+        "path": {"modifier": "EXCLUDES", "value": "/path/to/library"}}
 
    所以「一键导入已保存筛选器」= 原样搬过来，能力上限就是 Stash 筛选面板
    的上限（标签/演员/工作室/合集/评分/日期/时长/分辨率/码率/缺失标记/路径/
@@ -36,6 +36,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from . import library_paths
@@ -591,3 +592,79 @@ _MODIFIER_ZH = {
     "BETWEEN": "介于", "NOT_BETWEEN": "不在区间", "IS_NULL": "为空",
     "NOT_NULL": "不为空",
 }
+
+
+# --------------------------------------------------------------- 库身份 / 创建
+
+def next_library_id(existing) -> str:
+    """分配未占用的 clib-N（取最小空闲整数；迁移与导入共用同一口径）。"""
+    used = {str(lib.get("id") or "") for lib in (existing or []) if isinstance(lib, dict)}
+    index = 1
+    while f"clib-{index}" in used:
+        index += 1
+    return f"clib-{index}"
+
+
+def unique_library_name(name: str, existing) -> str:
+    """重名自动加 (2)/(3)…（与已有序号不冲突）；空名返回空串交给调用方报错。"""
+    wanted = str(name or "").strip()
+    if not wanted:
+        return ""
+    used = {str(lib.get("name") or "").casefold() for lib in (existing or [])
+            if isinstance(lib, dict)}
+    if wanted.casefold() not in used:
+        return wanted
+    seq = 2
+    while f"{wanted} ({seq})".casefold() in used:
+        seq += 1
+    return f"{wanted} ({seq})"
+
+
+def create_library(spec: Dict[str, Any], existing=()) -> Dict[str, Any]:
+    """给一条自定义媒体库分配身份并规范化（迁移与导入共用；不合法抛 ValueError）。
+
+    - id：给了且未被占用就沿用；缺省/占用/格式不合法时分配最小空闲 clib-N；
+    - name：必填，重名自动加 (2)/(3)…；
+    - mode：缺省按旧配置推断（默认场景库）；显式给了非法值抛错；
+    - filter：新配置过 `normalise`；旧配置（tags/logic/paths）现场换算；
+    - find：只留合法 sort/direction，非法排序值抛错（与 settings 写入口径一致）。
+    """
+    if not isinstance(spec, dict):
+        raise ValueError("第 1 项必须是对象")
+    existing = [lib for lib in (existing or []) if isinstance(lib, dict)]
+    raw_mode = str(spec.get("mode") or "").strip().lower()
+    if raw_mode and raw_mode not in MODES:
+        raise ValueError("库类型必须是 " + " / ".join(MODES))
+    mode = raw_mode or mode_of(spec)
+    raw_filter = spec.get("filter")
+    if isinstance(raw_filter, dict) and raw_filter:
+        library_filter = normalise(raw_filter)
+    else:
+        library_filter = normalise(legacy_filter({**spec, "mode": mode}))
+    name = unique_library_name(str(spec.get("name") or "").strip(), existing)
+    if not name:
+        raise ValueError("缺少媒体库名称")
+    lib_id = str(spec.get("id") or "").strip()
+    used_ids = {str(lib.get("id") or "") for lib in existing}
+    if not re.fullmatch(r"clib-[a-z0-9][a-z0-9_-]*", lib_id) or lib_id in used_ids:
+        lib_id = next_library_id(existing)
+    find: Dict[str, str] = {}
+    raw_find = spec.get("find")
+    if isinstance(raw_find, dict):
+        sort = str(raw_find.get("sort") or "").strip().lower()
+        direction = str(raw_find.get("direction") or "").strip().upper()
+        if sort:
+            if sort not in SORT_FIELDS.get(mode, set()) and not re.fullmatch(r"random_\d+", sort):
+                raise ValueError(f"{name}: {mode} 不支持按 {sort} 排序")
+            find["sort"] = sort
+        if direction in {"ASC", "DESC"}:
+            find["direction"] = direction
+        elif direction:
+            raise ValueError(f"{name}: 排序方向必须是 ASC 或 DESC")
+    entry: Dict[str, Any] = {"id": lib_id, "name": name, "mode": mode, "filter": library_filter}
+    if find:
+        entry["find"] = find
+    source = str(spec.get("source") or "").strip()
+    if source:
+        entry["source"] = source
+    return entry

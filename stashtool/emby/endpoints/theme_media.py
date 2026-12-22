@@ -20,9 +20,10 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
+from ..request_params import settings_of
 
-from .. import runtime
-from ..public_mode import apply_public_test_video, public_test_video_url
+from .. import media_cache, media_source as media_source_builder, runtime
+from ..public_mode import public_test_video_url
 from ..runtime import stash_query
 
 log = logging.getLogger("stashtool.emby.theme")
@@ -31,19 +32,14 @@ router = APIRouter()
 
 THEME_ITEM_PREFIX = "preview-scene-"
 
-_THEME_INFO: "OrderedDict[str, tuple]" = OrderedDict()
-_THEME_TICKS: "OrderedDict[str, tuple]" = OrderedDict()
-_THEME_INFO_TTL = 600.0
-_THEME_TICKS_TTL = 6 * 3600.0
-_THEME_CACHE_MAX = 512
-
-
-def _settings(request: Request):
-    return request.app.state.settings
+# 缓存实现/TTL/容量都在 media_cache（theme_info 600s、theme_ticks 6h、各 512 条）
+_THEME_INFO = media_cache.theme_info_cache
+_THEME_TICKS = media_cache.theme_ticks_cache
+_MISS = object()
 
 
 def _flag(request: Request, key: str) -> bool:
-    raw = _settings(request).get(key)
+    raw = settings_of(request).get(key)
     if raw is None or raw == "":
         return True
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
@@ -57,18 +53,11 @@ def theme_scene_id(item_id: str) -> Optional[str]:
     return sid if sid.isdigit() else None
 
 
-def _cache_put(cache: "OrderedDict[str, tuple]", key: str, value) -> None:
-    cache[key] = value
-    while len(cache) > _THEME_CACHE_MAX:
-        cache.popitem(last=False)
-
-
 async def theme_scene_info(scene_id: str) -> Optional[Dict[str, Any]]:
     """场景标题 + 有没有预览片（TTL 缓存：详情页每次 itemshow 只查一次）。"""
-    now = time.time()
-    hit = _THEME_INFO.get(scene_id)
-    if hit and now - hit[0] < _THEME_INFO_TTL:
-        return hit[1]
+    hit = _THEME_INFO.get(scene_id, _MISS)
+    if hit is not _MISS:
+        return hit
     info = None
     try:
         res = await stash_query(
@@ -82,16 +71,15 @@ async def theme_scene_info(scene_id: str) -> Optional[Dict[str, Any]]:
             }
     except Exception as exc:  # noqa: BLE001
         log.debug("theme scene lookup failed for %s: %s", scene_id, exc)
-    _cache_put(_THEME_INFO, scene_id, (now, info))
+    _THEME_INFO.put(scene_id, info)
     return info
 
 
 async def theme_preview_ticks(scene_id: str) -> Optional[int]:
     """预览片时长（ticks）。Stash 生成的 mp4 moov 在尾部：取尾部 256KB 解 mvhd。"""
-    now = time.time()
-    hit = _THEME_TICKS.get(scene_id)
-    if hit and now - hit[0] < _THEME_TICKS_TTL:
-        return hit[1]
+    hit = _THEME_TICKS.get(scene_id, _MISS)
+    if hit is not _MISS:
+        return hit
     ticks = None
     try:
         import httpx
@@ -118,33 +106,16 @@ async def theme_preview_ticks(scene_id: str) -> Optional[int]:
                 ticks = int(duration / timescale * 10_000_000)
     except Exception as exc:  # noqa: BLE001
         log.debug("theme preview ticks failed for %s: %s", scene_id, exc)
-    _cache_put(_THEME_TICKS, scene_id, (now, ticks))
+    _THEME_TICKS.put(scene_id, ticks)
     return ticks
 
 
 def theme_media_source(item_id: str, ticks: Optional[int],
                        public_url: str = "") -> Dict[str, Any]:
     ms_id = "preview-" + (item_id[len(THEME_ITEM_PREFIX):] or item_id)
-    source = {
-        "Id": ms_id,
-        "Name": "预览",
-        "Container": "mp4",
-        "Type": "Default",
-        "Protocol": "Http",
-        "IsRemote": False,
-        "SupportsDirectPlay": False,
-        "SupportsDirectStream": True,
-        "SupportsTranscoding": False,
-        "DirectStreamUrl": f"/Videos/{item_id}/stream?static=true&MediaSourceId={ms_id}",
-        "RunTimeTicks": ticks,
-        "DefaultAudioStreamIndex": 1,
-        "MediaStreams": [
-            {"Type": "Video", "Index": 0, "Codec": "h264", "IsDefault": True,
-             "IsInterlaced": False, "VideoRange": "SDR"},
-            {"Type": "Audio", "Index": 1, "Codec": "aac", "IsDefault": True},
-        ],
-    }
-    return apply_public_test_video(source, public_url)
+    return media_source_builder.preview_media_source(
+        ms_id=ms_id, item_id=item_id, ticks=ticks, public_url=public_url)
+
 
 
 def theme_video_item(scene_id: str, info: Dict[str, Any], ticks: Optional[int]) -> Dict[str, Any]:
@@ -263,7 +234,7 @@ async def playback_for_theme(item_id: str, request: Request) -> Optional[Dict[st
     return {
         "MediaSources": [theme_media_source(
             item_id, await theme_preview_ticks(scene_id),
-            public_test_video_url(_settings(request)))],
+            public_test_video_url(settings_of(request)))],
         "PlaySessionId": f"theme-{scene_id}",
     }
 

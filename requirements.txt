@@ -5,3 +5,9 @@ uvicorn[standard]>=0.27
 httpx>=0.27
 Pillow>=10.0
 watchfiles>=0.21
+# 下载管理（docs/95）：CD2 走 gRPC（只要传输，消息编解码在 stashtool/downloads/proto.py）
+grpcio>=1.60
+# cron 表达式（下载降级复核 + 语料同步共用一套口径）
+croniter>=2.0
+# ed2k 分块 MD4（docs/96 §12.4）：OpenSSL 3 默认不带 legacy provider，hashlib 无 md4
+pycryptodome>=3.20

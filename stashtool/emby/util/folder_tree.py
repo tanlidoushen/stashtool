@@ -25,14 +25,16 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import media_cache
+
 FOLDER_PREFIX = "folder-"
 CACHE_TTL_SECONDS = 600.0
 # 路径联想（admin API）会按用户输入的前缀各建一个键，键数量随打字增长；
 # 每次写入前清掉过期项并给总条数封顶，避免长跑后把整棵目录树缓存几十份。
 CACHE_LIMIT = 64
 
-# key -> (expires_at, [(scene_id, path), ...])
-_CACHE: Dict[str, Tuple[float, List[Tuple[str, str]]]] = {}
+# key -> [(scene_id, path)]（TTL/容量见 media_cache.folder_cache：600s / 64 条，单调钟）
+_CACHE = media_cache.folder_cache
 _LOCKS: Dict[str, asyncio.Lock] = {}
 # folder_id -> 父级 id（库 id 或上层目录 id）：面包屑用
 PARENTS: Dict[str, str] = {}
@@ -81,12 +83,12 @@ async def scan(stash, key: str, *, scope: Optional[Dict[str, Any]] = None,
                path_prefix: str = "") -> List[Tuple[str, str]]:
     """`[(scene_id, path)]`。scope 与 path_prefix 二选一，结果按 key 缓存。"""
     cached = _CACHE.get(key)
-    if cached and cached[0] > time.monotonic():
-        return cached[1]
+    if cached is not None:
+        return cached
     async with _lock_for(key):
         cached = _CACHE.get(key)
-        if cached and cached[0] > time.monotonic():
-            return cached[1]
+        if cached is not None:
+            return cached
         scene_filter: Dict[str, Any] = {}
         if scope:
             scene_filter.update(scope)
@@ -107,21 +109,15 @@ async def scan(stash, key: str, *, scope: Optional[Dict[str, Any]] = None,
                     rows.append((str(scene.get("id")), p))
         rows.sort(key=lambda r: r[1].lower())
         _prune()
-        _CACHE[key] = (time.monotonic() + CACHE_TTL_SECONDS, rows)
+        _CACHE.put(key, rows)
         return rows
 
 
 def _prune() -> None:
-    """丢掉过期缓存项；仍超限时按到期时间从早到晚砍到 `CACHE_LIMIT`。"""
-    now = time.monotonic()
-    for stale in [k for k, (expires, _rows) in list(_CACHE.items()) if expires <= now]:
-        _CACHE.pop(stale, None)
-        _LOCKS.pop(stale, None)
-    overflow = len(_CACHE) - CACHE_LIMIT
-    if overflow > 0:
-        for key, _value in sorted(_CACHE.items(), key=lambda kv: kv[1][0])[:overflow]:
-            _CACHE.pop(key, None)
-            _LOCKS.pop(key, None)
+    """丢掉过期缓存项；锁表只在异常长大时清空（未持有的锁被丢弃无副作用）。"""
+    _CACHE.prune()
+    if len(_LOCKS) > 256:
+        _LOCKS.clear()
 
 
 def invalidate() -> None:

@@ -19,9 +19,21 @@ from .. import library_filters, library_paths
 from ..emby.auth import check_admin
 from ..emby import bridge_store, custom_store
 from ..emby.router import _IMAGE_CACHE, _filter_resolver, libraries
-from ..settings import GROUPS, Settings, _validate_custom_libraries as _VALIDATE_LIBRARIES
+from ..settings import GROUPS, Settings
 
 log = logging.getLogger("stashtool.admin")
+
+
+def _apply_settings_update(settings: Settings, patch: Dict[str, Any], *, tag: str) -> Dict[str, Any]:
+    """落盘配置并处理共用的后效（刮削缓存失效）；patch 与 restore 走同一条路。"""
+    touched = settings.update(patch)
+    if any(str(k).startswith("SCRAPE_") for k in patch):
+        try:
+            from ..scrape import settings_changed
+            settings_changed(settings, patch.keys())
+        except Exception:  # noqa: BLE001 —— 失效缓存失败不该让保存报错
+            log.warning("admin %s: scrape 缓存失效失败", tag, exc_info=True)
+    return touched
 
 
 async def _saved_filter_count(stash, mode: str, filter_dict: Dict[str, Any],
@@ -66,6 +78,9 @@ async def _saved_filter_count(stash, mode: str, filter_dict: Dict[str, Any],
 # 门禁 scripts/check_ui_coverage.py 会双向校验。
 FEATURES = [
     {"id": "emby-gateway", "name": "Emby 网关", "status": "ready", "route": "gateway"},
+    {"id": "stashdb", "name": "StashDB 浏览", "status": "ready", "route": "stashdb"},
+    {"id": "downloads", "name": "下载管理", "status": "ready", "route": "downloads"},
+    {"id": "scrape", "name": "文件刮削", "status": "ready", "route": "scrape"},
     {"id": "diagnostics", "name": "诊断", "status": "ready", "route": "diagnostics"},
     {"id": "stream-link", "name": "直链加速", "status": "ready", "route": "stream-link"},
 ]
@@ -139,7 +154,7 @@ def build_admin_router() -> APIRouter:
                         "或移除对应环境变量后再用管理界面配置。" % "、".join(locked)),
             )
         try:
-            touched = settings.update(patch)
+            touched = _apply_settings_update(settings, patch, tag="settings")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         restart = sorted(k for k, v in touched.items() if v)
@@ -366,7 +381,7 @@ def build_admin_router() -> APIRouter:
             patch_data = {k: v for k, v in patch_data.items() if k not in locked}
             log.info("admin config restore skipped env-locked keys: %s", locked)
         try:
-            touched = settings.update(patch_data)
+            touched = _apply_settings_update(settings, patch_data, tag="restore")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         saved_bridges = (bridge_store.save(settings.config_dir, {"bridges": bridge_rows})
@@ -598,8 +613,6 @@ def build_admin_router() -> APIRouter:
             raise HTTPException(status_code=502, detail=f"读取 Stash 已保存筛选器失败：{exc}") from exc
         current = [dict(lib) for lib in (settings.get("CUSTOM_LIBRARIES") or [])
                    if isinstance(lib, dict)]
-        used_ids = {str(lib.get("id") or "") for lib in current}
-        used_names = {str(lib.get("name") or "").casefold() for lib in current}
         sources = {str(lib.get("source") or "") for lib in current if lib.get("source")}
         created, skipped = [], []
         for raw in (data.get("findSavedFilters") or []):
@@ -629,29 +642,16 @@ def build_admin_router() -> APIRouter:
                     (("sort", (raw.get("find_filter") or {}).get("sort")),
                      ("direction", (raw.get("find_filter") or {}).get("direction")))
                     if v}
-            library = {"id": "clib-tmp", "name": name, "mode": mode,
-                       "filter": library_filter, "source": str(raw.get("id"))}
-            if find:
-                library["find"] = find
-            final_name, seq = name, 2
-            while final_name.casefold() in used_names:
-                final_name = f"{name} ({seq})"
-                seq += 1
-            library["name"] = final_name
             try:
-                validated = _VALIDATE_LIBRARIES([library])[0]
+                spec = library_filters.create_library(
+                    {"name": name, "mode": mode, "filter": library_filter,
+                     "source": str(raw.get("id")), "find": find}, current)
             except ValueError as exc:
                 skipped.append({"id": raw.get("id"), "name": name, "reason": str(exc)})
                 continue
-            index = 1
-            while f"clib-{index}" in used_ids:
-                index += 1
-            validated["id"] = f"clib-{index}"
-            used_ids.add(validated["id"])
-            current.append(validated)
-            used_names.add(final_name.casefold())
+            current.append(spec)
             sources.add(str(raw.get("id")))
-            created.append({"id": validated["id"], "name": final_name, "mode": mode,
+            created.append({"id": spec["id"], "name": spec["name"], "mode": mode,
                             "count": probe.get("count"), "saved_filter": str(raw.get("id"))})
         if created:
             try:
@@ -746,22 +746,29 @@ def build_admin_router() -> APIRouter:
         from ..emby import stream_link
         mode = stream_link.mode_of(settings)
         rules = settings.get("STREAM_PATH_MAP") or []
+        bases = stream_link.cd2_bases(settings, request)
         return {
             "mode": mode,
             "modes": [{"value": m, "label": stream_link.MODE_LABELS[m]}
                       for m in stream_link.MODES],
             "cache": stream_link.cache_stats(),
+            "bases": bases,
+            "host": stream_link.request_host(request),
+            "mixed_content": {"value": stream_link.mixed_policy(settings),
+                              "label": stream_link.MIXED_LABELS[stream_link.mixed_policy(settings)]},
             "configured": {
                 "alist_url": bool(str(settings.get("ALIST_URL") or "").strip()),
                 "alist_token": bool(str(settings.get("ALIST_TOKEN") or "").strip()),
                 "cd2_url": str(settings.get("CD2_URL") or "").strip(),
+                "cd2_url_http": str(settings.get("CD2_URL_HTTP") or "").strip(),
             },
             "rules": len(rules) if isinstance(rules, list) else 0,
         }
 
     @router.get("/stream-link/test")
-    async def stream_link_test(request: Request, scene: str = "", path: str = ""):
-        """试算一条直链：给 scene id 或文件路径，返回映射结果与最终地址。"""
+    async def stream_link_test(request: Request, scene: str = "", path: str = "",
+                               scheme: str = ""):
+        """试算一条直链：给 scene id 或文件路径，返回映射结果与两种协议各自会拿到的地址。"""
         settings = _guard(request)
         from ..emby import stream_link
         stash = request.app.state.stash
@@ -783,19 +790,45 @@ def build_admin_router() -> APIRouter:
             info["reason"] = "当前模式不用自己算直链"
             return info
         if mode == "cd2":
-            base = str(settings.get("CD2_URL") or "").strip()
             if not mapped:
                 info["reason"] = "没有匹配的路径映射规则"
-            elif not base:
-                info["reason"] = "还没配 CloudDrive2 地址"
-            else:
-                info.update(ok=True, url=stream_link.build_cd2_url(base, mapped))
+                return info
+            targets = stream_link.cd2_targets(settings, mapped, request)
+            info["urls"] = {key: (value.get("url") or "") for key, value in targets.items()}
+            want = scheme.lower() if scheme.lower() in ("http", "https") \
+                else stream_link.page_scheme(request)
+            chosen = targets[want]
+            info.update({key: value for key, value in chosen.items() if key != "bases"})
+            info["scheme"] = want
+            info["url"] = chosen.get("url") or ""
+            info["ok"] = bool(info["url"])
+            if not info["url"]:
+                info["reason"] = chosen.get("reason") or "还没配 CloudDrive2 地址"
             return info
         url, detail = (await stream_link.alist_direct(settings, request, mapped)) if mapped \
             else ("", {"reason": "没有匹配的路径映射规则"})
         info.update(detail)
         info["ok"] = bool(url)
         return info
+
+    @router.get("/stream-link/probe")
+    async def stream_link_probe(request: Request, scene: str = "", path: str = ""):
+        """逐条探测 CD2 基址（服务器侧 Range 0-0）：哪个地址填错了/不通一眼看到。"""
+        settings = _guard(request)
+        from ..emby import stream_link
+        stash = request.app.state.stash
+        if not path and scene:
+            raw = scene.split("-", 1)[1] if scene.startswith("scene-") else scene
+            try:
+                files = await stream_link.fetch_scene_files(stash, raw)
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=400, detail=f"查 Stash 路径失败：{exc}")
+            if not files:
+                raise HTTPException(status_code=400, detail="这个条目没有文件路径")
+            path = str(files[0]["path"])
+        mapped = stream_link.map_path(path, stream_link.rules_of(settings), "cd2") if path else ""
+        return {"mapped": mapped or "",
+                "results": await stream_link.probe_bases(settings, mapped or "", request)}
 
     @router.post("/stream-link/clear-cache")
     async def stream_link_clear_cache(request: Request):

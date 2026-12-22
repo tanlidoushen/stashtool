@@ -9,6 +9,7 @@
 - `redirect`：Stash 自己的 302 原样透传（默认，最省事也最不容易错）
 - `alist`   ：`STREAM_PATH_MAP` 把 Stash 路径映射成 Alist 路径 → 请求 `/d/` 拿 CDN 直链
 - `cd2`     ：映射成 CloudDrive2 路径 → 按 `/static/http/<host:port>/False/<编码路径>` 直接拼
+  （基址有两条：公网 https 与局域网 http，按客户端访问本服务的协议自动选，见 `choose_base`）
 - `proxy`   ：服务器跟 302 取字节转发（客户端连不到网盘时的兜底）
 
 失败一律返回 None，由调用方回落到「Stash 302」或「代理」，绝不把半截地址甩给播放器。
@@ -132,13 +133,158 @@ def dynamic_ttl(url: str, now: Optional[int] = None, margin: int = 300) -> int:
 
 
 def page_scheme(request) -> str:
+    """客户端访问本服务用的协议（反代要看 X-Forwarded-Proto）。"""
     forwarded = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
-    return (forwarded or str(request.url.scheme or "")).lower()
+    scheme = (forwarded or str(request.url.scheme or "")).lower()
+    return "https" if scheme == "https" else "http"
 
 
 def scheme_mismatch(request, url: str) -> bool:
     """https 页面 + http 直链 = 浏览器按混合内容拦掉，必须回落代理。"""
     return page_scheme(request) == "https" and str(url or "").lower().startswith("http://")
+
+
+# ------------------------------------------------------------ 基址（按访问协议选）
+#
+# 同一个 CloudDrive2 通常有两张脸：局域网 `http://<内网 IP>:<端口>` 和公网
+# `https://cd2.example.com:8081`。以前只存一个，于是 http 访问也被迫走公网域名
+# （绕一圈回家，慢且占上行）；只存局域网地址又会让 https 页面撞混合内容。
+# 现在两条都存，按**客户端访问本服务的协议**挑：同协议优先，http 页面可以退到
+# https 地址（升级不算混合内容），https 页面拿到 http 地址时由
+# `STREAM_MIXED_CONTENT` 决定「照样给客户端」还是「回落服务器转发」。
+#
+# 主机也可以动态：Stash 与 CD2 在同一台设备上时，局域网地址不用写死 IP ——
+# 填 `http://{host}:19798`（或干脆只填 `19798`）就按**客户端访问本服务用的主机**
+# 展开，换 IP / 换主机名 / 走 DDNS 都不用改配置。
+
+HOST_PLACEHOLDER = "{host}"
+_PORT_ONLY_RE = re.compile(r"^:?(\d{1,5})$")
+
+
+def request_host(request) -> str:
+    """客户端访问本服务用的主机（反代优先 X-Forwarded-Host），保留 IPv6 方括号。"""
+    if request is None:
+        return ""
+    raw = ""
+    headers = getattr(request, "headers", None) or {}
+    for key in ("x-forwarded-host", "host"):
+        raw = str(headers.get(key) or "").split(",")[0].strip()
+        if raw:
+            break
+    if not raw:
+        raw = str(getattr(request, "base_url", "") or "")
+    if "://" in raw:
+        raw = urlparse(raw).netloc
+    if raw.startswith("["):                       # [fe80::1]:18098
+        end = raw.find("]")
+        return raw[: end + 1] if end > 0 else raw
+    return raw.split(":")[0]
+
+
+def expand_base(value: str, host: str) -> str:
+    """展开基址：只填端口 → `http://<主机>:<端口>`；含 `{host}` → 换成本次请求的主机。
+
+    拿不到主机时返回空串（宁可这一条基址不可用，也不要拼出一个错主机的地址）。
+    """
+    value = str(value or "").strip().rstrip("/")
+    if not value:
+        return ""
+    port_only = _PORT_ONLY_RE.match(value)
+    if port_only:
+        return f"http://{host}:{port_only.group(1)}" if host else ""
+    if HOST_PLACEHOLDER in value:
+        return value.replace(HOST_PLACEHOLDER, host) if host else ""
+    return value
+
+
+def cd2_bases(settings, request=None) -> List[Dict[str, Any]]:
+    """CD2 基址清单（配置顺序：主地址 → 局域网 http 地址），scheme 取自地址本身。
+
+    `template` 是配置里的原样（可能含 `{host}`），`url` 是按本次请求展开后的地址。
+    """
+    out: List[Dict[str, str]] = []
+    seen: set = set()
+    host = request_host(request)
+    for key in ("CD2_URL", "CD2_URL_HTTP"):
+        raw = str(settings.get(key) or "").strip().rstrip("/")
+        if not raw:
+            continue
+        value = expand_base(raw, host)
+        if not value or value in seen:
+            continue
+        parsed = urlparse(value)
+        out.append({"key": key, "url": value, "template": raw,
+                    "dynamic": raw != value,
+                    "scheme": (parsed.scheme or "http").lower(),
+                    "host": parsed.netloc})
+        seen.add(value)
+    return out
+
+
+def choose_base(settings, scheme: str, request=None) -> Tuple[Optional[Dict[str, str]], Dict[str, Any]]:
+    """按访问协议挑基址，返回 `(基址 或 None, 诊断信息)`。
+
+    同协议优先；没有同协议的就退回另一个（https 页面退回 http 地址时，
+    是否真的用由 `allow_mixed()` 决定，不在这里拦）。
+    """
+    want = "https" if str(scheme or "").lower() == "https" else "http"
+    bases = cd2_bases(settings, request)
+    info: Dict[str, Any] = {"page_scheme": want, "bases": [b["url"] for b in bases]}
+    if not bases:
+        info["reason"] = "还没配 CloudDrive2 地址"
+        return None, info
+    same = [b for b in bases if b["scheme"] == want]
+    chosen = same[0] if same else bases[0]
+    info.update(base=chosen["url"], base_key=chosen["key"], base_scheme=chosen["scheme"],
+                scheme_match=chosen["scheme"] == want)
+    if chosen["scheme"] != want:
+        info["reason"] = f"没有 {want} 基址，改用 {chosen['scheme']} 的 {chosen['url']}"
+    return chosen, info
+
+
+def cd2_targets(settings, mapped: str, request=None) -> Dict[str, Dict[str, Any]]:
+    """两种访问协议各自会拿到什么直链（管理页试算一次看全）。"""
+    out: Dict[str, Dict[str, Any]] = {}
+    for want in ("http", "https"):
+        base, info = choose_base(settings, want, request)
+        entry: Dict[str, Any] = dict(info)
+        entry["url"] = build_cd2_url(base["url"], mapped) if base and mapped else ""
+        out[want] = entry
+    return out
+
+
+MIXED_POLICIES = ("direct", "proxy")
+MIXED_LABELS = {"direct": "照样给 http 直链", "proxy": "回落服务器转发"}
+
+
+def mixed_policy(settings) -> str:
+    value = str(settings.get("STREAM_MIXED_CONTENT") or "direct").strip().lower()
+    return value if value in MIXED_POLICIES else "direct"
+
+
+def allow_mixed(settings) -> bool:
+    """https 页面拿到自己拼的 http 直链时，是否照样交给客户端。
+
+    只作用于 alist / cd2 这类**本服务自己拼**的直链：地址是用户按「客户端能访问到」
+    亲自配的，要不要冒险由他定。上游 Stash 的 302 仍按协议守卫回落代理 —— 那条地址
+    不是本服务配的，也无法判断客户端能不能访问。
+    """
+    return mixed_policy(settings) == "direct"
+
+
+def should_redirect(request, settings, url: str) -> bool:
+    """自己拼的直链是否可以直接 302 给客户端（协议不一致时看混合内容策略）。"""
+    if not url:
+        return False
+    return not scheme_mismatch(request, url) or allow_mixed(settings)
+
+
+def redirect_response(url: str, status_code: int = 302):
+    """302 直通。链接随访问协议变化，不让客户端/中间层把错协议的那一条缓存住。"""
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(
+        url, status_code=status_code,
+        headers={"Cache-Control": "no-store", "Vary": "X-Forwarded-Proto"})
 
 
 # ------------------------------------------------------------------ 缓存
@@ -252,6 +398,34 @@ async def alist_direct(settings, request, alist_path: str) -> Tuple[str, Dict[st
     return "", {"reason": f"Alist 返回 {status or '无响应'}"}
 
 
+async def probe_bases(settings, mapped: str = "", request=None,
+                      timeout: float = 6.0) -> List[Dict[str, Any]]:
+    """从服务器侧逐个探测 CD2 基址：给 `mapped` 就探真文件（Range 0-0），否则探根路径。
+
+    服务器能连通不等于客户端能连通，但「地址填错 / 服务没起 / 端口不通 / 证书不对」
+    这几类问题都会在这里现形，比等用户报「点了没反应」快。
+    """
+    results: List[Dict[str, Any]] = []
+    for base in cd2_bases(settings, request):
+        target = build_cd2_url(base["url"], mapped) if mapped else base["url"] + "/"
+        started = time.time()
+        entry: Dict[str, Any] = {"key": base["key"], "base": base["url"],
+                                 "scheme": base["scheme"], "target": target,
+                                 "ok": False, "status": 0, "ms": 0, "error": ""}
+        try:
+            async with client().stream("GET", target, headers={"Range": "bytes=0-0"},
+                                       timeout=timeout) as resp:
+                entry["status"] = resp.status_code
+                entry["ok"] = resp.status_code in (200, 206)
+                entry["content_type"] = resp.headers.get("content-type", "")
+                entry["content_range"] = resp.headers.get("content-range", "")
+        except httpx.HTTPError as exc:
+            entry["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        entry["ms"] = int((time.time() - started) * 1000)
+        results.append(entry)
+    return results
+
+
 async def resolve(settings, request, stash, scene_id: str) -> Tuple[str, Dict[str, Any]]:
     """返回 `(直链 或 "", 诊断信息)`；任何异常都由这里收口成空直链。"""
     mode = mode_of(settings)
@@ -275,11 +449,11 @@ async def resolve(settings, request, stash, scene_id: str) -> Tuple[str, Dict[st
         return "", info
     info["mapped"] = mapped
     if mode == "cd2":
-        base = str(settings.get("CD2_URL") or "").strip()
-        if not base:
-            info["reason"] = "还没配 CloudDrive2 地址"
+        base, detail = choose_base(settings, page_scheme(request), request)
+        info.update(detail)
+        if base is None:
             return "", info
-        url = build_cd2_url(base, mapped)
+        url = build_cd2_url(base["url"], mapped)
         info["url"] = url
         return url, info
 

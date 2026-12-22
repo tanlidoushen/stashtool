@@ -21,10 +21,13 @@ const testVideoUrl = computed(() => settings.value?.PUBLIC_TEST_VIDEO_URL || '')
 const PREVIEW_LABELS = { mp4: '预览片 mp4', webp: '动画 WebP', auto: '自动' }
 const previewMode = computed(() => settings.value?.CARD_PREVIEW_MODE || 'mp4')
 const previewPublicWebp = computed(() => settings.value?.CARD_PREVIEW_PUBLIC_WEBP !== false)
+const previewSound = computed(() => settings.value?.CARD_PREVIEW_SOUND !== false)
 const effectivePreview = computed(() => {
   if (enabled.value && previewPublicWebp.value) return '动画 WebP（公共模式锁定）'
   return PREVIEW_LABELS[previewMode.value] || previewMode.value
 })
+// 锁定时下拉被公共模式覆盖：禁用它，免得「显示 mp4、实际用 WebP」让人以为还能选
+const previewLocked = computed(() => enabled.value && previewPublicWebp.value)
 const DEFAULT_TEST_VIDEO_URL = 'https://media.w3.org/2010/05/sintel/trailer.mp4'
 
 // 屏蔽标签（与 sjp 公共模式的 ban_tags 同口径）
@@ -74,6 +77,7 @@ function toggleHideNoImage() { save({ PUBLIC_HIDE_NO_IMAGE: !hideNoImage.value }
 function toggleTestVideo() { save({ PUBLIC_TEST_VIDEO: !testVideo.value }) }
 function savePreviewMode(event) { save({ CARD_PREVIEW_MODE: String(event.target.value || 'mp4') }) }
 function togglePreviewPublicWebp() { save({ CARD_PREVIEW_PUBLIC_WEBP: !previewPublicWebp.value }) }
+function togglePreviewSound() { save({ CARD_PREVIEW_SOUND: !previewSound.value }) }
 function saveTestVideoUrl(event) {
   const url = String(event.target.value || '').trim() || DEFAULT_TEST_VIDEO_URL
   save({ PUBLIC_TEST_VIDEO_URL: url })
@@ -166,8 +170,9 @@ onMounted(load)
       <div class="card">
         <div class="card-head"><div><h2>卡片预览</h2><p>网页端卡片悬停/点按时的动态预览源；改完最多 4 秒在已打开的页面上生效，不用重新下发脚本。</p></div><span class="badge">{{ effectivePreview }}</span></div>
         <div class="card-body public-protection">
-          <div class="public-option"><div><strong>预览源</strong><p>mp4 是 Stash 生成的预览片（带声音）；动画 WebP 是一张动图，没有声音、也不占一个视频解码器（NAS 上更省）。这个开关对所有浏览器与客户端 WebView 统一生效。</p></div><label class="switch-row preview-mode-select"><select :value="previewMode" :disabled="busy" aria-label="卡片预览源" @change="savePreviewMode"><option value="mp4">预览片 mp4（带声音）</option><option value="webp">动画 WebP（无声音）</option><option value="auto">自动（先 mp4，失败退 WebP）</option></select></label></div>
+          <div class="public-option"><div><strong>预览源</strong><p>mp4 是 Stash 生成的预览片（带声音）；动画 WebP 是一张动图，没有声音、也不占一个视频解码器（NAS 上更省）。这个开关对所有浏览器与客户端 WebView 统一生效。</p></div><label class="switch-row preview-mode-select"><select :value="previewMode" :disabled="busy || previewLocked" :title="previewLocked ? '公共模式已锁定动画 WebP：先关掉下面的「公共模式下强制动画 WebP」才能改预览源' : ''" aria-label="卡片预览源" @change="savePreviewMode"><option value="mp4">预览片 mp4（带声音）</option><option value="webp">动画 WebP（无声音）</option><option value="auto">自动（先 mp4，失败退 WebP）</option></select></label></div>
           <div class="public-option"><div><strong>公共模式下强制动画 WebP</strong><p>公共模式会把 mp4 预览换成公开测试片，卡片上不该出现测试片；开着时预览源自动锁成动画 WebP。关掉则仍按上面的预览源。</p></div><label class="switch-row"><span class="switch"><input type="checkbox" :checked="previewPublicWebp" :disabled="busy" @change="togglePreviewPublicWebp" /><span class="switch-track" /></span><span class="small muted">{{ previewPublicWebp ? '已开启' : '已关闭' }}</span></label></div>
+          <div class="public-option"><div><strong>预览出声</strong><p>鼠标悬停与触屏点按共用一个开关；只有 mp4 预览有声音，动画 WebP 本身没有音轨。浏览器自动播策略拦下带声音的播放时会自动退回静音。</p></div><label class="switch-row"><span class="switch"><input type="checkbox" :checked="previewSound" :disabled="busy" @change="togglePreviewSound" /><span class="switch-track" /></span><span class="small muted">{{ previewSound ? '已开启' : '已关闭' }}</span></label></div>
           <p class="small muted">当前实际使用：{{ effectivePreview }}</p>
         </div>
       </div>

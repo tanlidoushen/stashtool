@@ -14,8 +14,16 @@ const page = (loader) => defineAsyncComponent(loader)
 const COMPONENTS = {
   dashboard: Dashboard,
   gateway: page(() => import('./pages/Gateway.vue')),
+  stashdb: page(() => import('./pages/StashDB.vue')),
+  'stashdb-performer': page(() => import('./pages/StashdbPerformer.vue')),
+  'stashdb-studio': page(() => import('./pages/StashdbStudio.vue')),
+  'stashdb-scene': page(() => import('./pages/StashdbScene.vue')),
+  'stashdb-corpus': page(() => import('./pages/StashdbCorpus.vue')),
   diagnostics: page(() => import('./pages/Diagnostics.vue')),
   'stream-link': page(() => import('./pages/StreamLink.vue')),
+  downloads: page(() => import('./pages/Downloads.vue')),
+  scrape: page(() => import('./pages/Scrape.vue')),
+  'scrape-duplicates': page(() => import('./pages/ScrapeDuplicates.vue')),
   settings: page(() => import('./pages/Settings.vue')),
   logs: page(() => import('./pages/Logs.vue')),
 }

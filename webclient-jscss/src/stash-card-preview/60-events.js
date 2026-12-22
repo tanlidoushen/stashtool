@@ -4,6 +4,12 @@
  * 全部挂在 document 上做事件委托，不扫 DOM、不挂 MutationObserver：
  * 虚拟滚动会不停重建卡片，逐个绑定必然泄漏。
  *
+ * 鼠标（2026-12-11 用户定调：悬停即播、和触屏同一套行为）：
+ *   · pointerover 命中场景卡片就**立刻**起播，不再等 hoverDelayMs（默认 0）；
+ *     快速划过一屏会各拉一次预览，代价是带宽，换来「指到就动」；
+ *   · 声音与触屏同一个开关（config.sound，服务端 CARD_PREVIEW_SOUND 可覆盖）；
+ *   · 移出卡片（不是移到自己的子元素）立刻收，滚出视口 / 切页也收。
+ *
  * 触屏语义（2026-12-07 用户定调：只有点一下才出预览，滑动不出）：
  *   · 手指落下（pointerdown）只记起点，**不**起播 —— 滑着碰到卡片不算；
  *   · 松手（pointerup）时同时满足「位移 ≤ touchMoveCancelPx」与「时长 ≤ tapMaxMs」
@@ -60,12 +66,19 @@ function onPointerOver(event) {
         return;
     }
     if (state.hoverTimer) clearTimeout(state.hoverTimer);
+    state.hoverTimer = 0;
     state.hoverCard = card;
+    var delay = config().hoverDelayMs;
+    if (delay <= 0) {
+        // 默认立刻起播：指到卡片就出画面
+        if (start(card, itemId)) watchCurrent();
+        return;
+    }
     state.hoverTimer = setTimeout(function () {
         state.hoverTimer = 0;
         if (state.hoverCard !== card) return;
         if (start(card, itemId)) watchCurrent();
-    }, config().hoverDelayMs);
+    }, delay);
 }
 
 function onPointerOut(event) {
@@ -124,7 +137,7 @@ function handleTap(card) {
         return;
     }
     // 只有真的起播了才吞掉随后那一下 click —— 起不来还吞，就是「点卡片没反应」
-    if (!start(card, itemId, true)) {
+    if (!start(card, itemId)) {
         stop();
         return;
     }

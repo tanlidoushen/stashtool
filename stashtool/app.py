@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -61,7 +62,51 @@ def create_app(mode: str = "all", settings: Optional[Settings] = None,
     core_settings, core_stash = _core(settings, stash)
     settings, stash = core_settings, core_stash
 
-    app = FastAPI(title="stashtool", version=__version__, docs_url=None, redoc_url=None)
+    @asynccontextmanager
+    async def lifespan(app_obj: FastAPI):
+        # StashDB 会话续期 + 快捷标签调度器：两端口各一个 app，但运行时是进程级单例，
+        # start/stop 幂等（见 stashtool/stashdb/runtime.py）。
+        runtime = getattr(app_obj.state, "stashdb", None)
+        if runtime is not None:
+            try:
+                await runtime.start()
+            except Exception as exc:  # noqa: BLE001 —— 登录失败不该让管理界面起不来
+                log.warning("stashdb 运行时启动失败：%s", exc)
+        # 下载调度（docs/95）：磁力 → 115 离线 → PikPak 兜底 → 本地/115 复制
+        downloads = getattr(app_obj.state, "downloads", None)
+        if downloads is not None:
+            try:
+                await downloads.start()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("下载调度启动失败：%s", exc)
+        # 文件刮削（docs/96）：扫描入库 → 指纹匹配 → 多源合并 → 写回
+        scrape = getattr(app_obj.state, "scrape", None)
+        if scrape is not None:
+            try:
+                await scrape.start()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("刮削 worker 启动失败：%s", exc)
+        try:
+            yield
+        finally:
+            if scrape is not None:
+                try:
+                    await scrape.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            if downloads is not None:
+                try:
+                    await downloads.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            if runtime is not None:
+                try:
+                    await runtime.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    app = FastAPI(title="stashtool", version=__version__, docs_url=None, redoc_url=None,
+                  lifespan=lifespan)
     app.state.settings = settings
     app.state.stash = stash
     app.state.started_at = time.time()
@@ -72,6 +117,24 @@ def create_app(mode: str = "all", settings: Optional[Settings] = None,
 
     if mode in ("all", "admin"):
         app.include_router(build_admin_router())
+
+        # ---- 下载管理（docs/95）：调度器是进程级单例，只在管理面注册
+        from .downloads import bind as bind_downloads, build_downloads_router
+        app.state.downloads = bind_downloads(settings)
+        app.include_router(build_downloads_router())
+
+        # ---- 文件刮削（docs/96）：worker 是进程级单例
+        from .scrape import bind as bind_scrape, build_scrape_router
+        app.state.scrape = bind_scrape(settings, stash)
+        app.include_router(build_scrape_router())
+        # 重复文件（docs/96 §14）：独立子路由，前缀同为 /admin/api/scrape（路径不重名即可）
+        from .scrape.api_dedupe import router as dedupe_router
+        app.include_router(dedupe_router)
+
+        # ---- StashDB 浏览（docs/90）：只在管理面注册，Emby 面由下面的 404 分支挡住
+        from .stashdb import bind as bind_stashdb, build_stashdb_router
+        app.state.stashdb = bind_stashdb(settings)
+        app.include_router(build_stashdb_router())
 
         # ---- admin SPA（注册在 emby 路由之前：emby 的 catch-all 会吃掉 /admin）
         if WEBUI_DIR.exists():

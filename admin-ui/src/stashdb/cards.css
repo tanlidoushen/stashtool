@@ -1,0 +1,630 @@
+/* ================ StashDB 卡片样式（MoviePilot 视觉语言，docs/90 §15） ================
+   作用域：全部落在 .sdb-root 下（页面给卡片区套 <div class="sdb-root">），不定义全局选择器。
+
+   设计来源是 MoviePilot 的媒体卡（MoviePilot-Frontend `components/cards/MediaCard.vue`、
+   `BackdropCard.vue` 与根目录 `DESIGN.md`）：
+   - 圆角 + 1px 语义描边，图片铺满，**底部压暗遮罩**上写字（on-media 固定浅色字，不随主题反转）；
+   - 角标是烟熏胶囊（rgba(13,14,17,.72) + 1px 亮边），不用彩色实底；
+   - 悬停整卡上浮 2px、图片轻微放大、阴影加深，标题两行截断；
+   - 数字一律 font-variant-numeric: tabular-nums；
+   - 容器查询处理窄卡（<220px 收敛字号、<170px 收掉次要角标）。
+   颜色只用 style.css 的语义令牌；压在图片上的文字用固定 on-media 色。 */
+
+/* ---- 网格（16:9 卡片；≤768 两列、≤640 单列） ---- */
+.sdb-root .row {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+	gap: 16px;
+	margin: 0;
+	padding: 0;
+}
+
+.sdb-root .col-3 {
+	min-width: 0;
+}
+
+/* ---- 卡片本体 ---- */
+.sdb-root .sdb-card {
+	position: relative;
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	border: 1px solid var(--border);
+	border-radius: 14px;
+	background: var(--surface);
+	box-shadow: var(--shadow-card);
+	overflow: hidden;
+	color: var(--fg);
+	container-type: inline-size;
+	transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+}
+
+.sdb-root .sdb-card:hover,
+.sdb-root .sdb-card:focus-within {
+	transform: translateY(-2px);
+	border-color: var(--border-strong);
+	box-shadow: var(--shadow-float);
+}
+
+/* ---- 媒体区（16:9） ---- */
+.sdb-root .sdb-card-media {
+	position: relative;
+	display: block;
+	aspect-ratio: 16 / 9;
+	background: var(--surface-3);
+	line-height: 0;
+	text-decoration: none;
+	overflow: hidden;
+}
+
+.sdb-root .sdb-card-media-link {
+	display: block;
+	width: 100%;
+	height: 100%;
+}
+
+.sdb-root .sdb-card-img {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	transition: transform .35s ease;
+}
+
+.sdb-root .sdb-card:hover .sdb-card-img {
+	transform: scale(1.03);
+}
+
+.sdb-root .sdb-card-ph {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: var(--fg-faint);
+	font-size: 30px;
+	background: var(--surface-3);
+}
+
+/* 底部压暗遮罩：只在文字上方留一段柔和过渡，图片主体基本不受影响 */
+.sdb-root .sdb-card-scrim {
+	position: absolute;
+	inset: auto 0 0 0;
+	height: 40%;
+	background: linear-gradient(
+		180deg,
+		rgba(13, 14, 17, 0) 0%,
+		rgba(13, 14, 17, .3) 62%,
+		rgba(13, 14, 17, .42) 100%
+	);
+	pointer-events: none;
+}
+
+/* 压在图上的两条文字：标题一行，第二行「工作室·日期·时长 …… 编号」。
+   整块是 flex 列；第二行是 flex 行 —— 可压缩的只有工作室名（吃省略号）和番号（优先让位），
+   日期、时长固定宽度：谁太长都不会把日期挤掉。
+   文字区自己带一层「浅→深」底：亮图上也压得住，且只用 14px 做过渡。 */
+.sdb-root .sdb-card-bottom {
+	position: absolute;
+	inset: auto 0 0 0;
+	padding: 14px 9px 7px;
+	display: flex;
+	flex-direction: column;
+	row-gap: 1px;
+	min-width: 0;
+	background: linear-gradient(
+		180deg,
+		rgba(13, 14, 17, 0) 0,
+		rgba(13, 14, 17, .6) 14px,
+		rgba(13, 14, 17, .85) 100%
+	);
+	pointer-events: none;
+}
+
+/* 标题恒为一行：超出省略号（整条标题放 title 属性里悬停可看） */
+.sdb-root .sdb-card-title {
+	margin: 0;
+	min-width: 0;
+	max-width: 100%;
+	pointer-events: auto;
+	text-decoration: none;
+	color: #f8fafc;
+	font-size: 12.5px;
+	font-weight: 550;
+	line-height: 1.35;
+	letter-spacing: -.005em;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	/* 亮图上也不糊：压暗遮罩之外再垫一层文字阴影 */
+	text-shadow: 0 1px 3px rgba(0, 0, 0, .65);
+}
+
+.sdb-root .sdb-card-title:hover {
+	text-decoration: underline;
+}
+
+/* 卡底第二行：工作室 · 日期 · 时长，右列番号。
+   工作室名可压缩（太长自己吃省略号），日期/时长不可压缩——优先保证日期永远可见。 */
+.sdb-root .sdb-card-meta {
+	display: flex;
+	align-items: baseline;
+	min-width: 0;
+	color: rgba(248, 250, 252, .84);
+	font-size: 10.5px;
+	line-height: 1.35;
+	white-space: nowrap;
+	overflow: hidden;
+	text-shadow: 0 1px 2px rgba(0, 0, 0, .6);
+}
+
+.sdb-root .sdb-card-meta > * {
+	flex: 0 0 auto;
+	white-space: nowrap;
+}
+
+/* 唯一可压缩的一项：工作室名。shrink 权重拉高——先让工作室名吃省略号，
+   等它压到 3em 下限了才轮到番号让位。 */
+.sdb-root .sdb-card-meta > a {
+	flex: 0 100 auto;
+	min-width: 3em;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+/* 分隔点由 CSS 生成：作为固定项的 ::before 存在，不会单独被压缩/残留在行首 */
+.sdb-root .sdb-card-meta > * + *::before {
+	content: '·';
+	margin: 0 4px;
+	opacity: .7;
+}
+
+/* 番号靠右，前面不加分隔点（它离左边那串很远，多一个「·」像噪声） */
+.sdb-root .sdb-card-meta > .sdb-card-code::before {
+	content: none;
+}
+
+.sdb-root .sdb-card-meta .num {
+	font-variant-numeric: tabular-nums;
+}
+
+.sdb-root .sdb-card-meta a {
+	color: inherit;
+	text-decoration: none;
+}
+
+.sdb-root .sdb-card-meta a:hover {
+	color: #fff;
+	text-decoration: underline;
+}
+
+.sdb-root .sdb-card-code {
+	/* 番号在最右：有富余空间时靠右（margin-left:auto）；不够时它先让位（吃省略号，悬停 title 看全） */
+	flex: 0 1 auto;
+	min-width: 0;
+	margin-left: auto;
+	padding-left: 6px;
+	color: rgba(248, 250, 252, .72);
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 10px;
+	line-height: 1.3;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	text-shadow: 0 1px 2px rgba(0, 0, 0, .6);
+}
+
+/* ---- 角标（烟熏胶囊，压在图上是固定浅字） ---- */
+.sdb-root .sdb-card-badges {
+	position: absolute;
+	inset: 6px 6px auto 6px;
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 5px;
+	pointer-events: none;
+}
+
+.sdb-root .sdb-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	height: 21px;
+	padding: 0 7px;
+	border: 1px solid rgba(248, 250, 252, .14);
+	border-radius: 999px;
+	background: rgba(13, 14, 17, .72);
+	color: #f8fafc;
+	font-size: 10.5px;
+	font-weight: 600;
+	letter-spacing: .01em;
+	font-variant-numeric: tabular-nums;
+	box-shadow: 0 2px 6px rgba(0, 0, 0, .22);
+	white-space: nowrap;
+}
+
+.sdb-root .sdb-badge.spacer {
+	margin-left: auto;
+}
+
+/* 在库：可点（跳本地播放），金色与老角标同口径 */
+.sdb-root .sdb-local-badge {
+	pointer-events: auto;
+	border-color: rgba(255, 240, 220, .22);
+	background: #806047;
+	color: #fff;
+	text-decoration: none;
+	transition: filter .15s ease;
+}
+
+.sdb-root .sdb-local-badge:hover {
+	filter: brightness(1.14);
+}
+
+html[data-theme="dark"] .sdb-root .sdb-local-badge {
+	background: #b9803f;
+	color: #1d1712;
+}
+
+.sdb-root .sdb-badge .dot {
+	width: 5.5px;
+	height: 5.5px;
+	border-radius: 50%;
+	background: #f093fb;
+}
+
+.sdb-root .sdb-badge .dot.male {
+	background: #4facfe;
+}
+
+/* 跨性别角标：紫点（对齐演员头像 OTHER 档的紫色渐变），与粉/蓝两档区分 */
+.sdb-root .sdb-badge .dot.trans {
+	background: #c07bf0;
+}
+
+/* ---- 演员行（海报下方信息条，横向滚动） ---- */
+.sdb-root .sdb-card-perfs {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	padding: 7px 10px 0;
+	min-width: 0;
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+
+.sdb-root .sdb-card-perfs::-webkit-scrollbar {
+	display: none;
+}
+
+.sdb-root .sdb-perf {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 2px;
+	width: 56px;
+	flex: 0 0 auto;
+	text-decoration: none;
+	color: var(--fg);
+}
+
+.sdb-root .sdb-perf-avatar {
+	position: relative;
+	width: 40px;
+	height: 52px;
+	border-radius: 8px;
+	overflow: hidden;
+	background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
+	box-shadow: 0 1px 4px rgba(0, 0, 0, .18);
+	transition: transform .18s ease;
+}
+
+.sdb-root .sdb-perf:hover .sdb-perf-avatar {
+	transform: translateY(-1px);
+	box-shadow: 0 3px 8px rgba(0, 0, 0, .26);
+}
+
+.sdb-root .sdb-perf-avatar > img:not(.sdb-perf-flag) {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	object-position: top;
+}
+
+.sdb-root .sdb-perf-avatar .fallback {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 100%;
+	height: 100%;
+	color: #fff;
+	font-size: 16px;
+	font-weight: 700;
+}
+
+.sdb-root .sdb-perf-avatar .sdb-perf-flag {
+	position: absolute;
+	right: 1px;
+	bottom: 1px;
+	width: 14px;
+	height: 10px;
+	border-radius: 2px;
+	object-fit: cover;
+	box-shadow: 0 0 0 1px rgba(0, 0, 0, .28);
+}
+
+.sdb-root .sdb-perf-fav {
+	position: absolute;
+	top: 1px;
+	left: 1px;
+	font-size: 9px;
+	line-height: 1;
+}
+
+.sdb-root .sdb-perf-name {
+	max-width: 100%;
+	color: var(--fg-muted);
+	font-size: 10.5px;
+	line-height: 1.25;
+	text-align: center;
+	/* 两行截断：52px 列里单行只能显示 "Brookly…"，两行能放下 "Brooklyn / Chase" */
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+	overflow-wrap: anywhere;
+	text-wrap: pretty;
+	/* 固定两行高度：一行名与两行名的「性别·年龄」行才能对齐 */
+	min-height: 2.5em;
+}
+
+.sdb-root .sdb-perf-marks {
+	display: flex;
+	align-items: center;
+	gap: 3px;
+	color: var(--fg-faint);
+	font-size: 10px;
+	line-height: 1;
+	font-variant-numeric: tabular-nums;
+}
+
+.sdb-root .sdb-perf-marks .breast.unknown {
+	opacity: .45;
+}
+
+/* ---- 操作行 ---- */
+.sdb-root .sdb-card-actions {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+	padding: 4px 8px 6px;
+	margin-top: auto;
+	border-top: 1px solid transparent;
+}
+
+.sdb-root .sdb-card:hover .sdb-card-actions {
+	border-top-color: var(--border);
+}
+
+.sdb-root .sdb-act {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 28px;
+	height: 28px;
+	padding: 0;
+	border: 1px solid transparent;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--fg-muted);
+	font-size: 14px;
+	line-height: 1;
+	text-decoration: none;
+	transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+
+.sdb-root .sdb-act:hover {
+	color: var(--fg);
+	border-color: var(--border);
+	background: var(--surface-2);
+}
+
+/* 卡片里的 <button> 控件（点开弹窗/交互，不能是链接）：抹掉浏览器默认按钮样式 */
+.sdb-root button.sdb-act {
+	font: inherit;
+	cursor: pointer;
+	appearance: none;
+}
+
+.sdb-root .sdb-act.local {
+	color: #4e9a68;
+}
+
+.sdb-root .sdb-act.local:hover {
+	color: #3e7f53;
+	border-color: rgba(78, 154, 104, .5);
+	background: rgba(78, 154, 104, .12);
+}
+
+html[data-theme="dark"] .sdb-root .sdb-act.local {
+	color: #8fd3a4;
+}
+
+html[data-theme="dark"] .sdb-root .sdb-act.local:hover {
+	color: #b9f0c4;
+	background: rgba(60, 120, 80, .18);
+}
+
+.sdb-root .sdb-act img {
+	width: 16px;
+	height: 16px;
+	border-radius: 3px;
+}
+
+/* 操作行图标是内联 SVG（不依赖 emoji 字体） */
+.sdb-root .sdb-act svg {
+	display: block;
+	width: 15px;
+	height: 15px;
+}
+
+/* ---- 无图占位（整卡同尺寸） ---- */
+.sdb-root .sdb-card-placeholder {
+	aspect-ratio: 16 / 9;
+	border-radius: 14px;
+	border: 1px solid var(--border);
+	background: var(--surface-2);
+}
+
+/* ---- 容器查询：窄卡收敛 ---- */
+@container (width < 220px) {
+	.sdb-root .sdb-card-title {
+		font-size: 12px;
+	}
+
+	.sdb-root .sdb-card-meta {
+		font-size: 10px;
+	}
+
+	.sdb-root .sdb-perf {
+		width: 44px;
+	}
+
+	.sdb-root .sdb-perf-avatar {
+		width: 34px;
+		height: 44px;
+	}
+
+	.sdb-root .sdb-perf-name {
+		font-size: 10px;
+	}
+}
+
+/* 卡宽不足 170px 时收掉时长时间（原来就有），此时工作室/日期/番号先保住位置 */
+@container (width < 170px) {
+	.sdb-root .sdb-card-meta .sdb-card-meta-extra {
+		display: none;
+	}
+
+	.sdb-root .sdb-card-badges .sdb-badge.fp,
+	.sdb-root .sdb-card-badges .sdb-badge.sub {
+		display: none;
+	}
+}
+
+/* ---- 响应式 ---- */
+@media (max-width: 1024px) {
+	.sdb-root .row {
+		grid-template-columns: repeat(auto-fill, minmax(228px, 1fr));
+		gap: 14px;
+	}
+}
+
+@media (max-width: 768px) {
+	.sdb-root .row {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 12px;
+	}
+
+	.sdb-root .sdb-card-actions {
+		gap: 2px;
+	}
+}
+
+@media (max-width: 640px) {
+	.sdb-root .row {
+		grid-template-columns: 1fr;
+		gap: 12px;
+	}
+
+	.sdb-root .sdb-perf {
+		width: 64px;
+	}
+
+	.sdb-root .sdb-perf-avatar {
+		width: 46px;
+		height: 60px;
+	}
+
+	.sdb-root .sdb-perf-name {
+		font-size: 11px;
+	}
+
+	/* 触控目标 ≥40px（卡底图标行，放到 44 会撑破窄卡） */
+	.sdb-root .sdb-act {
+		width: 40px;
+		height: 40px;
+		font-size: 16px;
+	}
+
+	.sdb-root .sdb-local-badge {
+		height: 24px;
+		padding: 0 9px;
+	}
+}
+
+/* ---- 浏览体验增强（docs/90 §35） ---- */
+
+/* 离屏卡片跳过布局/绘制：长列表续页时不再每次都重排整墙 */
+.sdb-root .col-3 {
+	content-visibility: auto;
+	contain-intrinsic-size: auto 340px;
+}
+
+/* 已看：淡化，鼠标移上去恢复；「隐藏已看」开关打开时直接不占位 */
+.sdb-root .col-3.is-seen .sdb-card {
+	opacity: .55;
+}
+
+.sdb-root .col-3.is-seen:hover .sdb-card,
+.sdb-root .col-3.is-seen:focus-within .sdb-card {
+	opacity: 1;
+}
+
+.sdb-root.hide-seen .col-3.is-seen {
+	display: none;
+}
+
+/* 键盘选中卡片 */
+.sdb-root .col-3.is-kb-active .sdb-card {
+	border-color: var(--primary);
+	outline: 2px solid var(--primary);
+	outline-offset: 2px;
+}
+
+/* 卡片密度：紧凑（手机两列）/ 标准 / 大图 */
+.sdb-root[data-density="compact"] .row {
+	grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+	gap: 12px;
+}
+
+.sdb-root[data-density="large"] .row {
+	grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+	gap: 18px;
+}
+
+@media (max-width: 1024px) {
+	.sdb-root[data-density="compact"] .row {
+		grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+		gap: 12px;
+	}
+}
+
+@media (max-width: 768px) {
+	.sdb-root[data-density="compact"] .row {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 10px;
+	}
+}
+
+@media (max-width: 640px) {
+	.sdb-root[data-density="compact"] .row {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 10px;
+	}
+
+	.sdb-root[data-density="large"] .row {
+		grid-template-columns: 1fr;
+	}
+}

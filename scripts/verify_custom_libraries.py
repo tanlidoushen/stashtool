@@ -442,5 +442,248 @@ class TagGroupMergeTests(unittest.TestCase):
             self.assertEqual(settings.get("LIBRARY_ORDER"), ["clib-1", "clib-x"])
 
 
+class BackendSeamTests(unittest.TestCase):
+    """downloads/backends：CD2 客户端换配置重建/关闭；Manager 可注入 backend 替身。"""
+
+    def test_clients_and_injection(self):
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+        from stashtool.downloads import backends as bk
+        from stashtool.downloads.manager import DownloadManager
+
+        made = []
+
+        class FakeCD2:
+            def __init__(self, addr, token, timeout=30):
+                self.addr, self.token, self.closed = addr, token, False
+                made.append(self)
+
+            def close(self):
+                self.closed = True
+
+        class FakePP:
+            def __init__(self, cli):
+                self.cli = cli
+
+        settings = {"CD2_GRPC": "a:1", "CD2_TOKEN": "t1", "DOWNLOAD_PIKPAK_CLI": "pp"}
+        with mock.patch.object(bk, "CD2Client", FakeCD2), mock.patch.object(bk, "PikPakCLI", FakePP):
+            clients = bk.BackendClients(settings)
+            first = clients.cd2
+            self.assertIs(first, clients.cd2)
+            settings["CD2_TOKEN"] = "t2"
+            second = clients.cd2
+            self.assertIsNot(first, second)
+            self.assertTrue(first.closed)
+            self.assertEqual(second.addr, "a:1")
+            self.assertEqual(second.token, "t2")
+            self.assertEqual(clients.pikpak.cli, "pp")
+            clients.close()
+            self.assertTrue(second.closed)
+            self.assertIsNone(clients._cd2_client)
+
+        class FakeBackends:
+            def __init__(self):
+                self.cd2 = object()
+                self.pikpak = object()
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_settings = SimpleNamespace(config_dir=tmp, get=lambda _key, default=None: default)
+            fb = FakeBackends()
+            manager = DownloadManager(fake_settings, backends=fb)
+            self.assertIs(manager.cd2, fb.cd2)
+            self.assertIs(manager.pikpak, fb.pikpak)
+
+
+class MediaSourceTests(unittest.TestCase):
+    """media_source：详情/PlaybackInfo 两种形状 + 公共测试片替换 + 空源。"""
+
+    def test_shapes_and_public_video(self):
+        from stashtool.emby import media_source as ms
+
+        base = dict(item_id="scene-9", name="T", path="/a.mp4", container="mp4",
+                    duration=60.0, size=1000, bitrate=2000, media_streams=[])
+        detail = ms.scene_media_source(detail=True, **base)
+        self.assertNotIn("IsRemote", detail)
+        self.assertNotIn("DirectStreamUrl", detail)
+        self.assertEqual(detail["ETag"] if "ETag" in detail else None, None)
+        playback = ms.scene_media_source(public_url="", **base)
+        self.assertEqual(playback["DirectStreamUrl"],
+                         "/Videos/scene-9/stream?static=true&MediaSourceId=scene-9")
+        self.assertEqual(playback["ETag"], "scene-9")
+        test = ms.scene_media_source(public_url="https://x/v.mp4", **base)
+        self.assertEqual(test["Path"], "https://x/v.mp4")
+        self.assertEqual(test["Protocol"], "Http")
+        self.assertTrue(test["IsRemote"])
+        self.assertEqual(test["DirectStreamUrl"], "https://x/v.mp4")
+        preview = ms.preview_media_source(ms_id="preview-9", item_id="preview-scene-9",
+                                          ticks=123, public_url="")
+        self.assertEqual(preview["Id"], "preview-9")
+        self.assertEqual(len(preview["MediaStreams"]), 2)
+        empty = ms.empty_media_source()
+        self.assertEqual(empty["Id"], "src1")
+        self.assertEqual(empty["MediaStreams"], [])
+
+
+class ItemQueryTests(unittest.TestCase):
+    """item_query：ParentId 前缀映射在字典口径/子句口径下一致，自定义库与空集不退化。"""
+
+    def test_scope_forms_match(self):
+        from stashtool.emby import item_query
+
+        class _Stash:
+            def __init__(self, tags):
+                self.tags = tags
+
+            async def query(self, gql, variables=None):
+                name = (variables or {}).get("n", "")
+                hit = self.tags.get(name)
+                return {"findTags": {"tags": [{"id": hit, "name": name}] if hit else []}}
+
+        class _Settings(dict):
+            def get(self, key):
+                return dict.get(self, key)
+
+        settings = _Settings({"CUSTOM_LIBRARIES": [
+            {"id": "clib-1", "name": "路径库", "paths": ["/netdisk/a"]},
+            {"id": "clib-2", "name": "标签库", "tags": ["甲"]},
+            {"id": "clib-3", "name": "演员库", "mode": "performers", "tags": ["甲"]},
+        ]})
+        stash = _Stash({"甲": "77"})
+        run = asyncio.run
+
+        self.assertEqual(run(item_query.scene_scope(stash, settings, "performer-5")),
+                         {"performers": {"value": ["5"], "modifier": "INCLUDES"}})
+        self.assertEqual(run(item_query.scene_scope(stash, settings, "group-9")),
+                         {"groups": {"value": ["9"], "modifier": "INCLUDES"}})
+        self.assertEqual(run(item_query.scope_clause(stash, settings, "group-9")),
+                         ("scene_filter: {movies: {value: $ids, modifier: INCLUDES}}",
+                          {"ids": ["9"]}))
+        self.assertEqual(run(item_query.scope_clause(stash, settings, "tag-%E7%94%B2")),
+                         ("scene_filter: {tags: {value: $ids, modifier: INCLUDES}}",
+                          {"ids": ["77"]}))
+        self.assertEqual(run(item_query.scene_scope(stash, settings, "tag-nope")),
+                         {"ids": {"value": [], "modifier": "INCLUDES"}})
+        self.assertEqual(run(item_query.scope_clause(stash, settings, "tag-nope")), (None, None))
+        clause, cvars = run(item_query.scope_clause(stash, settings, "clib-2"))
+        self.assertEqual(clause, "scene_filter: $sf")
+        self.assertEqual(cvars["sf"]["tags"]["value"], ["77"])
+        self.assertEqual(run(item_query.scene_scope(stash, settings, "clib-3")), {})
+        self.assertEqual(run(item_query.scope_clause(stash, settings, "clib-3")), (None, None))
+        self.assertEqual(run(item_query.scene_scope(stash, settings, "stash-scenes")), {})
+        self.assertEqual(item_query.public_scene_limit(_Settings(PUBLIC_MODE=True,
+                                                                 PUBLIC_SCENE_LIMIT=5)), 5)
+        self.assertEqual(item_query.public_scene_limit(_Settings(PUBLIC_MODE=False)), 0)
+
+
+class TTLCacheTests(unittest.TestCase):
+    """media_cache.TTLCache：过期、LRU 上限、字节预算、负缓存(None) 区分。"""
+
+    def test_ttl_lru_and_bytes(self):
+        from stashtool.emby import media_cache as mc
+
+        now = [1000.0]
+        cache = mc.TTLCache(default_ttl=10, max_entries=2, clock=lambda: now[0])
+        cache.put("a", 1)
+        cache.put("b", 2)
+        self.assertEqual(cache.get("a"), 1)          # 访问刷新 LRU
+        cache.put("c", 3)                            # 淘汰最久未用的 b
+        self.assertIsNone(cache.get("b"))
+        self.assertEqual(len(cache), 2)
+        now[0] += 11                                 # 过期
+        self.assertIsNone(cache.get("a"))
+        self.assertEqual(len(cache), 1)
+
+        # 负缓存：缓存的 None 与「没有」可区分
+        neg = mc.TTLCache(default_ttl=5, clock=lambda: now[0])
+        miss = object()
+        neg.put("k", None)
+        self.assertIs(neg.get("k", miss), None)
+        self.assertIs(neg.get("nope", miss), miss)
+        neg.put("short", 1, ttl=1)
+        now[0] += 2
+        self.assertIsNone(neg.get("short"))
+
+        # 字节预算：写入超限淘汰最旧
+        sizes = mc.TTLCache(max_bytes=10, sizer=len, clock=lambda: now[0])
+        sizes.put("x", "12345")
+        sizes.put("y", "12345")
+        sizes.put("z", "12345")
+        self.assertIsNone(sizes.get("x"))
+        self.assertEqual(sizes.get("z"), "12345")
+        self.assertEqual(sizes.pop("z"), "12345")
+        self.assertEqual(len(sizes), 1)
+
+
+class RequestHelperTests(unittest.TestCase):
+    """共享请求 helper：paging/query_int 口径 + 实体名解析信封包装。"""
+
+    def test_paging_and_query_int(self):
+        from types import SimpleNamespace
+        from stashtool.emby import request_params as rp
+
+        req = SimpleNamespace(query_params={"Limit": "abc", "limit": "25", "startIndex": "-3"})
+        self.assertEqual(rp.query_int(req, "Limit", "limit", default=60), 25)
+        self.assertEqual(rp.paging(req, 60, max_limit=100), (25, 0))
+        req2 = SimpleNamespace(query_params={"StartIndex": "40", "Limit": "999"})
+        self.assertEqual(rp.paging(req2, 60, max_limit=100), (100, 40))
+        self.assertEqual(rp.paging(SimpleNamespace(query_params={})), (60, 0))
+
+    def test_entity_resolver_envelope(self):
+        from stashtool.emby import entity_ids
+
+        calls = []
+
+        async def query(gql, variables):
+            calls.append(variables)
+            return {"data": {"findTags": {"tags": [{"id": "7", "name": "AbC"}]}}}
+
+        wrapped = entity_ids.envelope_query(query)
+        ident = asyncio.run(entity_ids.resolve_entity_id(wrapped, "tag", "abc", cached=False))
+        self.assertEqual(ident, "7")
+        self.assertEqual(calls[0]["n"], "abc")
+        self.assertIsNone(asyncio.run(
+            entity_ids.resolve_entity_id(wrapped, "bogus", "x", cached=False)))
+
+
+class LibraryCreateTests(unittest.TestCase):
+    """库身份/创建口径（迁移与导入共用）：clib-N 分配、重名、旧配置换算、非法排序拒绝。"""
+
+    def test_identity_allocation(self):
+        existing = [{"id": "clib-1", "name": "甲"}, {"id": "clib-3", "name": "乙"}]
+        self.assertEqual(library_filters.next_library_id(existing), "clib-2")
+        self.assertEqual(library_filters.next_library_id([]), "clib-1")
+        self.assertEqual(library_filters.unique_library_name("丙", existing), "丙")
+        self.assertEqual(library_filters.unique_library_name("甲", existing), "甲 (2)")
+        self.assertEqual(
+            library_filters.unique_library_name("甲", existing + [{"name": "甲 (2)"}]),
+            "甲 (3)")
+
+    def test_create_library_normalises_and_dedupes(self):
+        existing = [{"id": "clib-1", "name": "甲", "mode": "scenes"}]
+        entry = library_filters.create_library(
+            {"name": "甲", "tags": ["Tag1"], "logic": "any", "paths": []}, existing)
+        self.assertEqual(entry["id"], "clib-2")
+        self.assertEqual(entry["name"], "甲 (2)")
+        self.assertEqual(entry["mode"], "scenes")
+        self.assertEqual(entry["filter"]["tags"]["modifier"], "INCLUDES")
+        # 显式合法 id 且未占用 → 沿用
+        reused = library_filters.create_library(
+            {"id": "clib-z", "name": "丁", "mode": "performers", "filter": {}}, existing)
+        self.assertEqual(reused["id"], "clib-z")
+        self.assertEqual(reused["mode"], "performers")
+        with self.assertRaises(ValueError):
+            library_filters.create_library({"name": "戊", "mode": "bogus"}, existing)
+        with self.assertRaises(ValueError):
+            library_filters.create_library(
+                {"name": "己", "mode": "performers", "find": {"sort": "scene_count"}}, existing)
+        with self.assertRaises(ValueError):
+            library_filters.create_library({"name": "   "}, existing)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

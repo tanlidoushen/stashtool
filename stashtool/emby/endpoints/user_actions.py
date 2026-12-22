@@ -18,6 +18,8 @@ from typing import Any, Dict, Optional
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
+from .. import entity_ids
+from ..request_params import paging, settings_of
 
 from .. import runtime
 from ..mapping import genre as genre_map
@@ -91,24 +93,6 @@ _LIGHT_SCENE_FIELDS = (
 
 # ------------------------------------------------------------------ helpers
 
-def _query_int(request: Request, *names: str, default: int) -> int:
-    """读整型查询参数（Emby 客户端大小写混用：Limit/limit、StartIndex/startIndex）。"""
-    for name in names:
-        raw = request.query_params.get(name)
-        if raw not in (None, ""):
-            try:
-                return int(raw)
-            except (TypeError, ValueError):
-                continue
-    return default
-
-
-def _paging(request: Request, default_limit: int = 60) -> tuple[int, int]:
-    limit = max(1, min(_query_int(request, "Limit", "limit", default=default_limit), 500))
-    start = max(0, _query_int(request, "StartIndex", "startIndex", default=0))
-    return limit, start
-
-
 async def _warm_genre() -> None:
     """刷新「哪些标签算 Genre」快照（format_jellyfin_item 同步读它）。
 
@@ -129,19 +113,11 @@ async def _tag_id_by_name(name: str) -> Optional[str]:
     if not name:
         return None
     try:
-        res = await stash_query(
-            "query FindTag($n: String!) { "
-            "findTags(tag_filter: {name: {value: $n, modifier: EQUALS}}) { tags { id name } } }",
-            {"n": name},
-        )
+        return await entity_ids.resolve_entity_id(
+            entity_ids.envelope_query(stash_query), "tag", name, cached=False)
     except Exception as exc:  # noqa: BLE001
         log.error("查标签 %s 失败: %s", name, exc)
         return None
-    tags = ((res.get("data") or {}).get("findTags") or {}).get("tags") or []
-    for tag in tags:
-        if (tag.get("name") or "").strip().lower() == name.strip().lower():
-            return tag["id"]
-    return None
 
 
 def _scene_filter_for_parent(parent_id: str) -> Dict[str, Any]:
@@ -170,7 +146,7 @@ async def endpoint_user_favorites(user_id: str, request: Request):
     tag_id = await _tag_id_by_name(runtime.FAVORITE_TAG)
     if not tag_id:
         return _empty_items()
-    limit, start = _paging(request, default_limit=100)
+    limit, start = paging(request, default_limit=100)
     q = (
         "query FindFavorites($tag_ids: [ID!], $per_page: Int!, $page: Int) {"
         "  findScenes("
@@ -525,7 +501,7 @@ async def endpoint_delete_item(item_id: str, request: Request, user_id: str = ""
 async def endpoint_user_items_resume(request: Request, user_id: str = ""):
     """`GET .../Items/Resume` — resume_time > 0 的场景，按最后播放时间倒序。"""
     await _warm_genre()
-    limit, start = _paging(request, default_limit=24)
+    limit, start = paging(request, default_limit=24)
     fetch = min(start + limit * 3, 200)
     # 看完的（≥90%）不进「继续观看」：Stash 播完仍保留 resume_time
     complete_ratio = 0.90
@@ -574,7 +550,7 @@ async def endpoint_user_items_latest(request: Request, user_id: str = ""):
     不是这些容器里的场景。上游 sjp 同样如此（`?ParentId=<演员库>` 回 BoxSet 数组）。
     """
     await _warm_genre()
-    limit, start = _paging(request, default_limit=16)
+    limit, start = paging(request, default_limit=16)
     parent_id = (request.query_params.get("ParentId")
                  or request.query_params.get("parentId") or "")
     if parent_id:

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ..settings import DEFAULT_PUBLIC_TEST_VIDEO_URL
+from .media_source import apply_public_test_video  # noqa: F401  (兼容旧导入路径)
 
 router = APIRouter()
 
@@ -19,22 +20,6 @@ def public_test_video_url(settings) -> str:
     raw = str(settings.get("PUBLIC_TEST_VIDEO_URL") or DEFAULT_PUBLIC_TEST_VIDEO_URL).strip()
     parsed = urlparse(raw)
     return raw if parsed.scheme in {"http", "https"} and parsed.netloc else ""
-
-
-def apply_public_test_video(media_source: Dict[str, Any], url: str) -> Dict[str, Any]:
-    """就地替换 Emby MediaSource 的所有播放地址，并返回原对象。"""
-    if url:
-        media_source.update({
-            "Path": url,
-            "Protocol": "Http",
-            "Container": "mp4",
-            "IsRemote": True,
-            "DirectStreamUrl": url,
-            "SupportsDirectPlay": True,
-            "SupportsDirectStream": True,
-            "SupportsTranscoding": False,
-        })
-    return media_source
 
 
 def card_preview_mode(settings) -> str:
@@ -55,4 +40,6 @@ async def public_mode_configuration(request: Request):
         # 卡片预览：公共模式下强制动画 WebP（mp4 预览会被换成测试片）
         "CardPreviewMode": card_preview_mode(settings),
         "CardPreviewPublicWebp": enabled and bool(settings.get("CARD_PREVIEW_PUBLIC_WEBP")),
+        # 悬停/点按预览是否出声（mp4 才有音轨）；注入脚本每 4s 读一次
+        "CardPreviewSound": bool(settings.get("CARD_PREVIEW_SOUND")),
     }, headers={"Cache-Control": "no-store"})

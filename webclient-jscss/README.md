@@ -1,25 +1,28 @@
 # SJP 注入脚本源码（jscss）
 
-「个性化管理」（CustomCssJS，存 `/config/customcssjs.json`）里注入脚本的**模块化源码 + 构建产物**。
+「个性化管理」（CustomCssJS，存 `/config/customcssjs.json`）里那 11 条脚本的**模块化源码 + 构建产物**。
 
-本仓库只带自己写的 4 条（预览时间轴 / 播放手势 / 卡片预览 / 公共模式遮罩）。其余条目（AVDB 系列、JavDB 评论）来自第三方插件或逆向的非公开 API，**不随本仓库分发**，见文末说明。
+原来是 8 个单文件，少的 200 行、多的 2700 行，合计 9.6k 行；改一处要在两千行里翻。现在每条拆成若干百来行的小模块（共 104 个文件），构建回一个单文件，整份粘进「个性化管理」即可，行为与拆分前一致（有自动校验，见下）。
 
 ## 一览
 
 | id | 线上条目名 | 源文件（行） | src 文件数 | 产物 dist（行） |
 |---|---|---|---|---|
+| `avdb-core` | AVDB 共享核心 | `AvdbMagicToolsClient.js`（1543） | 14 | `AvdbMagicToolsClient.js`（1183） |
+| `avdb-daily` | AVDB 每日推荐 | `AvdbMagicToolsDailyRecommendFeature.js`（2719） | 19 | `AvdbMagicToolsDailyRecommendFeature.js`（2257） |
+| `avdb-actor-wall` | AVDB 演员墙 | `AvdbMagicToolsActorWallFeature.js`（820） | 7 | `AvdbMagicToolsActorWallFeature.js`（689） |
+| `avdb-extra-fanart` | AVDB 影片剧照 | `AvdbMagicToolsExtraFanartFeature.js`（801） | 8 | `AvdbMagicToolsExtraFanartFeature.js`（611） |
+| `avdb-actor-stills` | AVDB 演员写真 | `AvdbMagicToolsActorStillsFeature.js`（1073） | 9 | `AvdbMagicToolsActorStillsFeature.js`（924） |
+| `avdb-boot` | AVDB 启动器 | `avdb-home.boot.js`（202） | 6 | `avdb-home.boot.js`（176） |
+| `sjp-javdb` | SJP JavDB 评论 | `sjp-javdb.js`（1110） | 11 | `sjp-javdb.js`（1000） |
 | `preview-timeline` | SJP 预览时间轴 | `sjp-preview-timeline.js`（1307） | 14 | `sjp-preview-timeline.js`（1154） |
 | `stash-gesture` | Stash 客户端手势 | 从客户端 APK 的 AMD 插件迁移（`../assets/stash-gesture/stashgesture-plugins.js`，375） | 7 | `stash-gesture.js`（524） |
-| `stash-card-preview` | Stash 卡片预览 | 手写（`src/stash-card-preview/`） | 8 | `stash-card-preview.js`（600） |
+| `stash-card-preview` | Stash 卡片预览 | 手写（`src/stash-card-preview/`） | 8 | `stash-card-preview.js`（672） |
 | `public-mode-mask` | 公共模式模糊遮罩 | 手写（`src/public-mode-mask/main.js`，122） | 1 | `public-mode-mask.js`（103） |
 
 > src 文件数含 `main.js`（入口）与 `env.js`（原 IIFE 形参），单个模块 60–300 行。
 
-> **不随仓库分发的条目**：AVDB 系列（`avdb-core` / `avdb-daily` / `avdb-actor-wall` /
-> `avdb-extra-fanart` / `avdb-actor-stills` / `avdb-boot`）是 Avdb Magic Tools 插件解包出来的副本，
-> 上游只发 DLL、仓库里没有任何许可证声明，再发布属于侵权，所以公开版已整条删除；
-> `sjp-javdb` 依赖逆向的非公开 API，同样删除。服务端的 `Plugins/AvdbMagicTools/*` 数据端点是
-> 本项目自己的实现，仍保留（给自有脚本的人用）。
+> 前 5 个是 Avdb Magic Tools 的厂商解包产物（上游未声明许可证），**只本机自用、不外发**；本代理在 `avdb-core` / `avdb-daily` / `avdb-actor-wall` / `avdb-actor-stills` 上各打过补丁，改动点在各自 `docs/<id>.md` 里标了「坑」。
 
 ## 目录
 

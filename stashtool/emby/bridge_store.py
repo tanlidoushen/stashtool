@@ -1,6 +1,6 @@
 """一体化数据桥：`{config_dir}/bridges.json`。
 
-内置 AVDB（演员写真索引），也允许在管理界面
+内置 AVDB（演员写真索引）与 JavDB（评论/相关清单），也允许在管理界面
 新增自定义条目。地址、密钥与启停只以本文件为准，功能代码按条目 id 直接
 读取，不需要为每个数据源登记环境变量。
 
@@ -12,14 +12,12 @@
 """
 from __future__ import annotations
 
-import json
 import os
 from typing import Any, Dict, List, Optional
 
-STORE_NAME = "bridges.json"
+from ..config_io import MASK, atomic_write, load_json
 
-# 接口回给前端时的掩码：读到的 key 一律显示成它，保存时收到它表示「没改」
-MASK = "******"
+STORE_NAME = "bridges.json"
 
 # 内置条目：id → 默认行 + 旧配置键（仅用于首次导入）
 BUILTIN: Dict[str, Dict[str, Any]] = {
@@ -79,16 +77,11 @@ def load(config_dir: str, mask: bool = False) -> List[Dict[str, Any]]:
     """
     path = store_path(config_dir)
     rows: List[Any] = []
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                rows = data.get("bridges") or []
-            elif isinstance(data, list):
-                rows = data
-        except Exception:
-            rows = []
+    data = load_json(path, dict)
+    if isinstance(data, dict):
+        rows = data.get("bridges") or []
+    elif isinstance(data, list):
+        rows = data
     cleaned = [_clean(r) for r in rows if isinstance(r, dict)]
     if not cleaned:
         cleaned = [_default_entry(bid) for bid in BUILTIN]
@@ -121,11 +114,7 @@ def save(config_dir: str, payload: Any) -> List[Dict[str, Any]]:
         if bid not in seen:
             cleaned.append(_default_entry(bid))
     path = store_path(config_dir)
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"bridges": cleaned}, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    atomic_write(path, {"bridges": cleaned}, indent=1)
     return cleaned
 
 

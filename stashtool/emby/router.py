@@ -16,19 +16,22 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from .entity_ids import filter_resolver as _filter_resolver
+from .item_query import public_scene_limit
+from .request_params import paging, settings_of, stash_of
 
-from . import compat, dto, runtime
+from . import compat, dto, item_query, media_cache, media_source as media_source_builder, runtime
 from .. import library_filters, library_paths
 from .auth import client_token, require_client_auth
 from . import library_cards
-from .public_mode import (
-    apply_public_test_video, public_test_video_url, router as public_mode_router,
-)
+from .public_mode import (public_test_video_url, router as public_mode_router)
 from .endpoints import avdb as avdb_endpoints
 from .endpoints import customcssjs as custom_endpoints
 from .endpoints import homescreen as home_endpoints
+from .endpoints import bif as bif_endpoints
 from .endpoints import media as media_endpoints
 from .endpoints import panels as panel_endpoints
+from .endpoints import playback_progress as progress_endpoints
 from .endpoints import playlists as playlist_endpoints
 from .endpoints import user_actions as action_endpoints
 from .endpoints import webclient as web_endpoints
@@ -61,9 +64,11 @@ router.include_router(home_endpoints.router)
 router.include_router(web_endpoints.router)
 router.include_router(playlist_endpoints.router)
 router.include_router(panel_endpoints.router)
+router.include_router(progress_endpoints.router)
 router.include_router(similar_endpoints.router)
 router.include_router(stub_endpoints.router)
 router.include_router(theme_endpoints.router)
+router.include_router(bif_endpoints.router)
 router.include_router(media_endpoints.router)
 
 # 与 sjp endpoints/items.py 的 scene_fields 逐字一致（客户端字段契约）
@@ -85,16 +90,8 @@ _CONTAINER_LIBS = frozenset({"stash-performers", "stash-studios", "stash-groups"
 
 # ------------------------------------------------------------------ helpers
 
-def _settings(request: Request):
-    return request.app.state.settings
-
-
-def _stash(request: Request):
-    return request.app.state.stash
-
-
 def _server_id(request: Request) -> str:
-    return str(_settings(request).get("SERVER_ID"))
+    return str(settings_of(request).get("SERVER_ID"))
 
 
 def _sort(request: Request, context: str = "scenes", parent_id: str = "") -> Tuple[str, str]:
@@ -113,7 +110,7 @@ def _sort(request: Request, context: str = "scenes", parent_id: str = "") -> Tup
         elif parent_id.startswith("clib-"):
             # 自定义库可以在配置里带默认排序（导入已保存筛选器时连排序一起搬过来）；
             # 没配时沿用 sjp 的 TAG_GROUPS_DEFAULT_SORT = PlayCount。
-            lib = _custom_library_by_id(_settings(request), parent_id)
+            lib = _custom_library_by_id(settings_of(request), parent_id)
             default = library_filters.find_of(lib) if lib else {}
             if default.get("sort"):
                 return default["sort"], default.get("direction") or "DESC"
@@ -123,20 +120,6 @@ def _sort(request: Request, context: str = "scenes", parent_id: str = "") -> Tup
         order = order or ("descending" if context == "scenes" else "ascending")
         field = sort_field(raw, "scenes") or "created_at"
     return field, sort_direction(order)
-
-
-def _paging(request: Request) -> Tuple[int, int]:
-    q = request.query_params
-    try:
-        limit = int(q.get("Limit") or q.get("limit") or 60)
-    except ValueError:
-        limit = 60
-    try:
-        start = int(q.get("StartIndex") or q.get("startIndex") or 0)
-    except ValueError:
-        start = 0
-    limit = max(1, min(limit, 500))
-    return limit, max(0, start)
 
 
 def _query(request: Request) -> str:
@@ -154,7 +137,7 @@ async def _tag_id(stash, name: str) -> Optional[str]:
 
 
 async def _custom_library(request: Request, lib_id: str) -> Optional[Dict[str, Any]]:
-    for lib in _settings(request).get("CUSTOM_LIBRARIES") or []:
+    for lib in settings_of(request).get("CUSTOM_LIBRARIES") or []:
         if isinstance(lib, dict) and lib.get("id") == lib_id:
             return lib
     return None
@@ -171,94 +154,23 @@ async def _custom_container(request: Request, parent_id: str) -> Optional[Dict[s
     """自定义库里的「磁贴型」库（演员/工作室/合集）→ 返回该库配置，否则 None。"""
     if not parent_id.startswith("clib-"):
         return None
-    lib = _custom_library_by_id(_settings(request), parent_id)
+    lib = _custom_library_by_id(settings_of(request), parent_id)
     if lib and library_filters.is_container(lib):
         return lib
     return None
-
-
-# 名字 → Stash id 的解析（旧配置只存标签名；导入的筛选器自带 id，一般用不到）
-_ENTITY_SPEC = {
-    "tag": ("findTags", "tags", "tag_filter"),
-    "performer": ("findPerformers", "performers", "performer_filter"),
-    "studio": ("findStudios", "studios", "studio_filter"),
-    "movie": ("findMovies", "movies", "movie_filter"),
-    "group": ("findGroups", "groups", "group_filter"),
-    "gallery": ("findGalleries", "galleries", "gallery_filter"),
-}
-_ENTITY_TTL = 900.0
-_ENTITY_CACHE: Dict[Tuple[str, str], Tuple[float, Optional[str]]] = {}
-
-
-async def _entity_id(stash, kind: str, name: str) -> Optional[str]:
-    """实体名 → id（大小写不敏感二次匹配；15 分钟缓存）。"""
-    label = str(name or "").strip()
-    if not label:
-        return None
-    key = (kind, label.casefold())
-    now = time.time()
-    hit = _ENTITY_CACHE.get(key)
-    if hit and hit[0] > now:
-        return hit[1]
-    spec = _ENTITY_SPEC.get(kind)
-    if not spec:
-        return None
-    finder, plural, arg = spec
-    try:
-        data = await stash.query(
-            f"query($n: String!) {{ {finder}({arg}: {{name: {{value: $n, modifier: EQUALS}}}})"
-            f" {{ {plural} {{ id name }} }} }}", {"n": label})
-    except Exception as exc:  # 名字里带 GraphQL 特殊字符不该让整页挂掉
-        log.debug("library filter: 解析 %s「%s」失败：%s", kind, label, exc)
-        return None
-    rows = ((data or {}).get(finder) or {}).get(plural) or []
-    match = next((r for r in rows
-                  if str(r.get("name") or "").strip().casefold() == label.casefold()), None)
-    ident = str(match["id"]) if match and match.get("id") is not None else None
-    _ENTITY_CACHE[key] = (now + _ENTITY_TTL, ident)
-    return ident
-
-
-def _filter_resolver(stash):
-    """给 `library_filters.to_graphql` 用的解析回调。"""
-    async def resolve(kind: str, name: str) -> Optional[str]:
-        return await _entity_id(stash, kind, name)
-    return resolve
 
 
 async def _library_scope(request: Request, lib: Dict[str, Any]) -> Dict[str, Any]:
     """自定义库 → 该实体类型的 GraphQL 过滤输入（保存筛选器形状的翻译）。"""
     mode = library_filters.mode_of(lib)
     raw = library_filters.filter_of(lib)
-    return await library_filters.to_graphql(raw, mode, _filter_resolver(_stash(request)))
+    return await library_filters.to_graphql(raw, mode, _filter_resolver(stash_of(request)))
 
 
 async def _scene_scope(request: Request, parent_id: str) -> Dict[str, Any]:
-    """ParentId → Stash scene_filter 的一部分。"""
-    stash = _stash(request)
-    if not parent_id or parent_id in {"stash-scenes", "scenes"}:
-        return {}
-    if parent_id.startswith("performer-") or parent_id.startswith("person-"):
-        pid = parent_id.split("-", 1)[1]
-        return {"performers": {"value": [pid], "modifier": "INCLUDES"}}
-    if parent_id.startswith("studio-"):
-        return {"studios": {"value": [parent_id.split("-", 1)[1]], "modifier": "INCLUDES"}}
-    if parent_id.startswith("group-"):
-        return {"groups": {"value": [parent_id.split("-", 1)[1]], "modifier": "INCLUDES"}}
-    if parent_id.startswith("tagitem-"):
-        return {"tags": {"value": [parent_id.split("-", 1)[1]], "modifier": "INCLUDES"}}
-    if parent_id.startswith("tag-"):
-        tid = await _tag_id(stash, parent_id.split("-", 1)[1])
-        return {"tags": {"value": [tid], "modifier": "INCLUDES"}} if tid else {"ids": {"value": [], "modifier": "INCLUDES"}}
-    if parent_id.startswith("clib-"):
-        lib = await _custom_library(request, parent_id)
-        if not lib:
-            return {}
-        if library_filters.is_container(lib):
-            # 磁贴型自定义库（演员/工作室/合集）不是场景父级
-            return {}
-        return await _library_scope(request, lib)
-    return {}
+    """ParentId → Stash scene_filter 的一部分（实现在 item_query.scene_scope）。"""
+    return await item_query.scene_scope(stash_of(request), settings_of(request), parent_id)
+
 
 
 def libraries(settings, request: Optional[Request] = None,
@@ -309,23 +221,13 @@ def _apply_public_mode(settings, tiles: List[Dict[str, Any]]) -> List[Dict[str, 
     return [t for t in tiles if t["id"] not in hidden]
 
 
-def public_scene_limit(settings) -> int:
-    """公共模式的场景数量上限（0 = 不限）。"""
-    if not _public_mode(settings):
-        return 0
-    try:
-        return max(0, int(settings.get("PUBLIC_SCENE_LIMIT") or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
 def _libraries(request: Request) -> List[Dict[str, Any]]:
-    return libraries(_settings(request), request)
+    return libraries(settings_of(request), request)
 
 
 def _library_id(request: Request, lib_id: str) -> str:
     """可选：Thru3D 要求 32hex；其余客户端保持可读 id。"""
-    if not _settings(request).get("THRU3D_GUID_IDS"):
+    if not settings_of(request).get("THRU3D_GUID_IDS"):
         return lib_id
     ua = request.headers.get("user-agent") or ""
     if "Dalvik" not in ua:
@@ -345,7 +247,7 @@ def _resolve_library_id(request: Request, value: str) -> str:
 
 @router.get("/System/Info/Public")
 async def system_info_public(request: Request):
-    settings = _settings(request)
+    settings = settings_of(request)
     return compat.public_info(
         str(settings.get("SERVER_NAME") or ""),
         str(settings.get("EMBY_REPORTED_VERSION") or ""),
@@ -355,7 +257,7 @@ async def system_info_public(request: Request):
 
 @router.get("/System/Info")
 async def system_info(request: Request):
-    settings = _settings(request)
+    settings = settings_of(request)
     return compat.system_info(
         str(settings.get("SERVER_NAME") or ""),
         str(settings.get("EMBY_REPORTED_VERSION") or ""),
@@ -379,7 +281,7 @@ async def users_public(request: Request):
 
 @router.post("/Users/AuthenticateByName")
 async def authenticate_by_name(request: Request):
-    settings = _settings(request)
+    settings = settings_of(request)
     # Emby 网页端发的是 form-urlencoded（`Username=…&Pw=…`），第三方客户端发 JSON，
     # 两种都要吃；只按 JSON 解析会让网页端登录永远 401。
     from urllib.parse import parse_qs
@@ -466,7 +368,7 @@ async def user_policy(user_id: str, request: Request):
 async def user_views(user_id: str, request: Request):
     from . import library_cards
 
-    settings = _settings(request)
+    settings = settings_of(request)
     items = [compat.folder_dto(_library_id(request, lib["id"]), lib["name"],
                                lib.get("collection_type") or "movies",
                                image_tag=library_cards.cover_image_tag(settings, lib["id"]))
@@ -513,8 +415,8 @@ async def items(request: Request):
 
 
 async def _items(request: Request) -> Any:
-    stash = _stash(request)
-    settings = _settings(request)
+    stash = stash_of(request)
+    settings = settings_of(request)
     # 刷新「哪些标签算 Genre」的快照（format_jellyfin_item 同步读它）
     try:
         await genre_map.genre_allowed_names()
@@ -522,7 +424,7 @@ async def _items(request: Request) -> Any:
         log.debug("genre snapshot failed: %s", exc)
     parent_raw = request.query_params.get("ParentId") or request.query_params.get("parentId") or ""
     parent_id = _resolve_library_id(request, parent_raw)
-    limit, start = _paging(request)
+    limit, start = paging(request)
     q = _query(request)
 
     # 影片详情页的「所属合集」（item.html 的 appearsOnListsItemsContainer）：
@@ -552,8 +454,12 @@ async def _items(request: Request) -> Any:
     # （文件夹 tab 永远空），这里按 scene.files[].path 现建目录树。
     #   - 不带 Recursive=true + IncludeItemTypes 含 Folder → 列该库的目录；
     #   - ParentId=folder-* → 列该目录；带 Recursive=true → 目录下所有场景。
-    recursive = (request.query_params.get("Recursive")
-                 or request.query_params.get("recursive") or "").strip().lower() == "true"
+    recursive_param = (request.query_params.get("Recursive")
+                       or request.query_params.get("recursive") or "").strip().lower()
+    recursive = recursive_param == "true"
+    # 「明确说不要递归」才算列目录：不带 Recursive 是「默认递归」（Emby 口径），
+    # 客户端不带这个参数时依旧是全区影片列表。
+    recursive_false = recursive_param == "false"
     sort_by_raw = (request.query_params.get("SortBy")
                    or request.query_params.get("sortBy") or "").lower()
     folder_mode = ("folder" in type_items) or ("isfolder" in sort_by_raw)
@@ -562,6 +468,15 @@ async def _items(request: Request) -> Any:
         if recursive:
             return await _folder_scenes(request, library_id, folder_path, limit, start)
         return await _folder_view(request, library_id, parent_id, folder_path, limit, start)
+    # Emby 语义：`Recursive=false` + 不带 IncludeItemTypes = 列直属子项（目录 + 文件）。
+    # Thru3D 的「文件夹」浏览正是这条（它只发 Recursive=false + ExcludeItemTypes），
+    # 不认就退化成整库影片墙，目录导航整块失效。只对「库根」生效，磁贴库/自定义
+    # 容器库不算（它们没有磁盘目录）。
+    if (parent_id and recursive_false and not folder_mode and not type_items and not q
+            and parent_id in {lib["id"] for lib in _libraries(request)}
+            and parent_id not in _CONTAINER_LIBS
+            and not await _custom_container(request, parent_id)):
+        folder_mode = True
     if parent_id and folder_mode and not recursive:
         return await _folder_view(request, parent_id, parent_id, "", limit, start)
 
@@ -600,6 +515,28 @@ async def _items(request: Request) -> Any:
     if extra:
         scope = scene_filters.merge(scope, extra)
     sort, direction = _sort(request, parent_id=parent_id)
+    # `SortBy=Random&RandomSeed=N`（Thru3D 的随机排序）：Stash 的 `sort: random`
+    # 每页重新抽，翻页会重复/漏。按 seed 定序后我们自己在这份顺序上切片。
+    seed_raw = (request.query_params.get("RandomSeed")
+                or request.query_params.get("randomSeed") or "").strip()
+    if sort == "random" and seed_raw.isdigit() and int(seed_raw) > 0:
+        all_ids = await item_query.seeded_random_ids(stash, scope, q, int(seed_raw), parent_id)
+        window = all_ids[start:start + limit]
+        scenes_map = await _scenes_by_ids(stash, window)
+        crop_tags = list(getattr(runtime, "POSTER_CROP_TAGS", []) or [])
+        items_out = [
+            compat.apply_scene_aspect(
+                format_jellyfin_item(scenes_map[sid],
+                                     parent_id=parent_id or "stash-scenes"),
+                scenes_map[sid], crop_tags)
+            for sid in window if sid in scenes_map
+        ]
+        total = len(all_ids)
+        cap = public_scene_limit(settings)
+        if cap and total > cap:
+            total = cap
+            items_out = items_out[:max(0, cap - start)]
+        return {"Items": items_out, "TotalRecordCount": total, "StartIndex": start}
     variables: Dict[str, Any] = {
         "filter": {"per_page": limit, "page": start // limit + 1,
                    "sort": sort, "direction": direction},
@@ -636,7 +573,7 @@ async def _person_scenes(request: Request, person_ids: str,
     同一个演员页还会并发探一排 IncludeItemTypes（Person/BoxSet/Series/Video…），
     只有 Movie/Episode 该出场景，其余一律空 —— 否则每条轨都是同一份场景列表。
     """
-    stash = _stash(request)
+    stash = stash_of(request)
     empty = {"Items": [], "TotalRecordCount": 0, "StartIndex": start}
     if type_items and not (type_items & {"movie", "episode"}):
         return empty
@@ -648,6 +585,17 @@ async def _person_scenes(request: Request, person_ids: str,
             break
     if not raw:
         return empty
+    # 客户端（Thru3D / 网页筛选菜单）可以一次勾多个演员，逗号拼起来：
+    # 只取第一个会让「多选演员」返回一个人的作品。
+    person_raws: List[str] = [raw]
+    for token in str(person_ids).split(",")[1:]:
+        token = token.strip()
+        for prefix in ("person-performer-", "performer-", "person-"):
+            if token.startswith(prefix):
+                token = token[len(prefix):]
+                break
+        if token and token not in person_raws:
+            person_raws.append(token)
 
     # Swiftfin 的演员页写死 Limit=20 且不翻页（界面上没有「查看全部」），
     # 上游 sjp 在 start=0 时把一页抬到 MAX_PAGE_SIZE，让人能一次翻完大分部作品。
@@ -658,7 +606,7 @@ async def _person_scenes(request: Request, person_ids: str,
     parent = f"person-{raw}"
     sort, direction = _sort(request, parent_id=parent)
     variables: Dict[str, Any] = {
-        "pid": [raw],
+        "pid": person_raws,
         "filter": {"per_page": limit, "page": start // limit + 1,
                    "sort": sort, "direction": direction},
     }
@@ -702,7 +650,7 @@ async def _included_in(request: Request, raw_ids: str, limit: int, start: int) -
       - 播放列表（`PLAYLIST_PARENT_TAG` 命名空间下的标签）
     ids 不认识（或不是 scene）时回空列表 —— 详情页会自己隐藏区块。
     """
-    stash = _stash(request)
+    stash = stash_of(request)
     types = {t.strip() for t in
              (request.query_params.get("IncludeItemTypes")
               or request.query_params.get("includeItemTypes") or "").lower().split(",")
@@ -770,7 +718,7 @@ def _folder_sort(request: Request, parent_id: str, sort: Optional[str] = None,
         return sort, direction or "ASC"
     q = request.query_params
     kind = "group"
-    lib = _custom_library_by_id(_settings(request), parent_id) if parent_id.startswith("clib-") else None
+    lib = _custom_library_by_id(settings_of(request), parent_id) if parent_id.startswith("clib-") else None
     if lib:
         kind = {"performers": "performer", "studios": "studio",
                 "movies": "group"}.get(library_filters.mode_of(lib), "group")
@@ -794,7 +742,7 @@ async def _performer_marker_page(request: Request, marker: str, limit: int, star
 
     全量拉取筛选后的演员 → 按聚合值排序 → 切片；上游 sjp 同款。
     """
-    stash = _stash(request)
+    stash = stash_of(request)
     flt: Dict[str, Any] = {"per_page": -1}
     if q:
         flt["q"] = q
@@ -855,7 +803,7 @@ async def _custom_folders(request: Request, lib: Dict[str, Any], limit: int, sta
     `movie_filter`；「收藏」tab 与内置库同口径（演员/工作室用原生 favorite，
     合集用 FAVORITE_TAG 标签）。
     """
-    stash = _stash(request)
+    stash = stash_of(request)
     mode = library_filters.mode_of(lib)
     spec = library_filters.MODES[mode]
     sort, direction = _folder_sort(request, lib["id"], sort, direction)
@@ -927,8 +875,8 @@ async def _folders(request: Request, parent_id: str, limit: int, start: int, q: 
     container = await _custom_container(request, parent_id)
     if container:
         return await _custom_folders(request, container, limit, start, q, sort, direction)
-    stash = _stash(request)
-    settings = _settings(request)
+    stash = stash_of(request)
+    settings = settings_of(request)
     fav = scene_filters.wants_favorite(request)
     sort, direction = _folder_sort(request, parent_id, sort, direction)
     if sort in (MARKER_EARLIEST, MARKER_RUNTIME) and parent_id == "stash-performers":
@@ -1031,6 +979,11 @@ async def _scenes_by_ids(stash, ids: List[str]) -> Dict[str, Dict[str, Any]]:
             for s in ((data.get("findScenes") or {}).get("scenes") or [])}
 
 
+# 随机排序的「稳定分页」缓存：key → (写入时刻, id 顺序)。
+# Thru3D 发 `SortBy=Random&RandomSeed=N` 并按 StartIndex 翻页，Stash 的
+# `sort: random` 每页都重新抽 → 翻页会重复/漏条目。按 seed 做哈希定序，
+# 同一份顺序上切片才能对上。
+
 def _folder_item(settings, library_id: str, path: str,
                  cover: Optional[str]) -> Dict[str, Any]:
     """目录卡片（8096 官方实例实测 12 键）。
@@ -1110,7 +1063,7 @@ def _folder_rows_key(path: str) -> str:
 
 async def _folder_rows(request: Request, path: str) -> List[Tuple[str, str]]:
     """某目录下的场景行（含子目录），子串命中再按前缀精确过滤。"""
-    stash = _stash(request)
+    stash = stash_of(request)
     rows = await folder_tree.scan(stash, _folder_rows_key(path), path_prefix=path)
     return folder_tree.subtree(rows, path)
 
@@ -1118,7 +1071,7 @@ async def _folder_rows(request: Request, path: str) -> List[Tuple[str, str]]:
 async def _folder_view(request: Request, library_id: str, parent_id: str, path: str,
                        limit: int, start: int) -> Dict[str, Any]:
     """「文件夹」视图的一页：子目录在前、文件（场景）在后（Emby 的 IsFolder,Filename）。"""
-    settings = _settings(request)
+    settings = settings_of(request)
     if library_id in _CONTAINER_LIBS:
         # 演员/工作室/合集是磁贴库，没有磁盘目录可翻
         return {"Items": [], "TotalRecordCount": 0, "StartIndex": start}
@@ -1127,7 +1080,7 @@ async def _folder_view(request: Request, library_id: str, parent_id: str, path: 
         rows = await _folder_rows(request, path)
         view = folder_tree.listing(rows, base=path)
     else:
-        stash = _stash(request)
+        stash = stash_of(request)
         scope = await _scene_scope(request, library_id)
         key = (f"lib:{library_id}:{sorted(scope.items())!r}" if scope
                else f"lib:{library_id}")
@@ -1146,7 +1099,7 @@ async def _folder_view(request: Request, library_id: str, parent_id: str, path: 
     window = range(start, min(start + limit, total))
     file_ids = [view["files"][idx - len(dirs_out)][0]
                 for idx in window if idx >= len(dirs_out)]
-    scenes = await _scenes_by_ids(_stash(request), file_ids)
+    scenes = await _scenes_by_ids(stash_of(request), file_ids)
     crop_tags = list(getattr(runtime, "POSTER_CROP_TAGS", []) or [])
     items: List[Dict[str, Any]] = []
     for idx in window:
@@ -1166,7 +1119,7 @@ async def _folder_scenes(request: Request, library_id: str, path: str, limit: in
     rows = await _folder_rows(request, path)
     total = len(rows)
     page = rows[start:start + limit]
-    scenes = await _scenes_by_ids(_stash(request), [sid for sid, _ in page])
+    scenes = await _scenes_by_ids(stash_of(request), [sid for sid, _ in page])
     crop_tags = list(getattr(runtime, "POSTER_CROP_TAGS", []) or [])
     parent = folder_tree.folder_id(library_id, path)
     items = [compat.apply_scene_aspect(
@@ -1177,8 +1130,8 @@ async def _folder_scenes(request: Request, library_id: str, path: str, limit: in
 
 
 async def _item(item_id: str, request: Request) -> Any:
-    stash = _stash(request)
-    settings = _settings(request)
+    stash = stash_of(request)
+    settings = settings_of(request)
     server_id = settings.get("SERVER_ID")
     item_id = _resolve_library_id(request, item_id)
     if folder_tree.is_folder_id(item_id):
@@ -1281,9 +1234,9 @@ async def _library_item_count(request: Request, lib_id: str) -> int:
     磁贴库里数的是磁贴个数（演员/工作室/合集），场景库（含标签库、自定义库）
     数的是 `_scene_scope` 过滤后的场景数。失败回 0：库页还要能打开。
     """
-    stash = _stash(request)
+    stash = stash_of(request)
     try:
-        lib = _custom_library_by_id(_settings(request), lib_id)
+        lib = _custom_library_by_id(settings_of(request), lib_id)
         if lib and library_filters.is_container(lib):
             mode = library_filters.mode_of(lib)
             spec = library_filters.MODES[mode]
@@ -1326,13 +1279,10 @@ async def _library_item_count(request: Request, lib_id: str) -> int:
 
 # ------------------------------------------------------------------ images
 
-_IMAGE_CACHE: Dict[str, Any] = {}  # 原图与整形后的图共用（值形状不同，键不冲突）
-
-# 文字图标负缓存（cache_key → (写入时刻, (bytes, content_type))）：只在
-# 「刚才 Stash 没图」时短暂记住，避免无封面条目反复打 Stash，同时保证补上
-# 封面后最多 120s 就能换回真图（上游 sjp `_FALLBACK_ICON_CACHE` 同口径）。
-_FALLBACK_CACHE: Dict[str, Any] = {}
-_FALLBACK_TTL = 120
+# 原图/整形图（TTL=IMAGE_CACHE_TTL_HOURS，put 时给）与文字图标负缓存（120s / 512 条）：
+# 实现都在 media_cache.TTLCache；`_IMAGE_CACHE` 这个别名仍被 admin/api.py 统计与清空。
+_IMAGE_CACHE = media_cache.image_cache
+_FALLBACK_CACHE = media_cache.fallback_cache
 
 # 生成图标不是真图：客户端/中间层别缓存（上游 sjp `_ICON_CACHE_HEADERS`）。
 _ICON_HEADERS = {"Cache-Control": "no-cache, must-revalidate", "Pragma": "no-cache"}
@@ -1344,10 +1294,14 @@ _ICON_HEADERS = {"Cache-Control": "no-cache, must-revalidate", "Pragma": "no-cac
 @router.get("/Users/{user_id}/Items/{item_id}/Images/{image_type}/{index}")
 async def item_image(item_id: str, image_type: str, request: Request,
                      user_id: str = "", index: str = "0"):
-    stash = _stash(request)
-    settings = _settings(request)
+    stash = stash_of(request)
+    settings = settings_of(request)
     if image_type.lower() not in {"primary", "backdrop", "thumb", "logo"}:
         return Response(status_code=404)
+    # THRU3D_GUID_IDS 下 /Views 把库磁贴 id 换成 32hex GUID 给 Android 客户端，
+    # 它会把同一串 GUID 拼进 `/Items/{id}/Images/Primary`。不还原成
+    # stash-*/tag-*/clib-* 就走不到 library_cards → 磁贴图空白（404）。
+    item_id = _resolve_library_id(request, item_id)
     path = _image_path(item_id)
     if not path and item_id.startswith("playlist-"):
         # 播放列表没有自己的图：拿列表里的一张场景截图当封面（上游 sjp 无此物）。
@@ -1398,16 +1352,14 @@ async def item_image(item_id: str, image_type: str, request: Request,
             # /preview 已改成 mp4，客户端按静态背景处理会闪一张首帧，
             # 所以优先 webp，个别场景没生成再退 preview。
             data = None
+            preview_ttl = int(settings.get("IMAGE_CACHE_TTL_HOURS") or 0) * 3600
             for preview_path in (f"/scene/{item_id.split('-', 1)[1]}/webp",
                                  f"/scene/{item_id.split('-', 1)[1]}/preview"):
-                preview = _IMAGE_CACHE.get(preview_path)
-                preview_ttl = int(settings.get("IMAGE_CACHE_TTL_HOURS") or 0) * 3600
-                if preview and preview_ttl and time.time() - preview[0] < preview_ttl:
-                    data = preview[1]
-                else:
+                data = _IMAGE_CACHE.get(preview_path) if preview_ttl else None
+                if not data:
                     data = await stash.fetch_image(preview_path)
                     if data and preview_ttl:
-                        _IMAGE_CACHE[preview_path] = (time.time(), data)
+                        _IMAGE_CACHE.put(preview_path, data, ttl=preview_ttl)
                 if data:
                     break
             if not data:
@@ -1421,16 +1373,16 @@ async def item_image(item_id: str, image_type: str, request: Request,
     max_w, max_h = _requested_size(request)
     variant = await _image_variant(request, stash, item_id, image_type, tag, max_w, max_h)
     cache_key = f"{path}|{variant}|{max_w}x{max_h}"
-    cached = _IMAGE_CACHE.get(cache_key)
-    if cached and ttl and time.time() - cached[0] < ttl:
-        body, ctype = cached[1]
+    cached = _IMAGE_CACHE.get(cache_key) if ttl else None
+    if cached:
+        body, ctype = cached
     else:
         # 兜底图标只是「此刻 Stash 没有可用图」的临时替代，不能按图片 TTL
         # 常驻（上游 sjp 的报文就叫禁缓存 + 120s 负缓存）：场景补了封面后要能
         # 很快换成真图，否则客户端会一直看到那张文字卡。
         neg = _FALLBACK_CACHE.get(cache_key)
-        if neg and time.time() - neg[0] < _FALLBACK_TTL:
-            return Response(content=neg[1][0], media_type=neg[1][1],
+        if neg is not None:
+            return Response(content=neg[0], media_type=neg[1],
                             headers=_ICON_HEADERS)
         data = await stash.fetch_image(path)
         body, ctype = (data or {}).get("body"), (data or {}).get("content_type") or ""
@@ -1449,31 +1401,26 @@ async def item_image(item_id: str, image_type: str, request: Request,
                 # （上游 sjp 在这些尺寸回 image/jpeg；不改会对不上）
                 if resized is not body:
                     body, ctype = resized, "image/jpeg"
-            if len(_FALLBACK_CACHE) > 512:
-                now_ts = time.time()
-                for stale in [k for k, v in _FALLBACK_CACHE.items()
-                              if now_ts - v[0] > _FALLBACK_TTL]:
-                    _FALLBACK_CACHE.pop(stale, None)
-            _FALLBACK_CACHE[cache_key] = (time.time(), (body, ctype))
+            _FALLBACK_CACHE.put(cache_key, (body, ctype))
             return Response(content=body, media_type=ctype, headers=_ICON_HEADERS)
         else:
             body, ctype = await asyncio.to_thread(
                 _shape_image, body, ctype, variant, max_w, max_h)
             _FALLBACK_CACHE.pop(cache_key, None)
         if ttl:
-            _IMAGE_CACHE[cache_key] = (time.time(), (body, ctype))
+            _IMAGE_CACHE.put(cache_key, (body, ctype), ttl=ttl)
     return Response(content=body, media_type=ctype,
                     headers={"Cache-Control": "public, max-age=86400"})
 
 
 # 原生客户端 UA：命中这些就不是 Emby 网页端（网页端图片请求不带 X-Emby-Client，
-# 只能靠 UA 判）。与 上游 sjp 的 is_emby_web 同一份名单。
+# 只能靠 UA 判）。与上游 sjp 的 is_emby_web 同一份名单。
 _NATIVE_UA_MARKERS = ("dalvik", "yamby", "infuse", "swiftfin", "senplayer",
                       "okhttp", "exoplayer", "python-urllib", "curl/", "kxmovie")
 
 # scene id → (过期时间, 标签口径, 是否竖版海报)：poster_crop_tags 判定要查 Stash，
 # 缓存 10 分钟；标签口径进缓存键，设置页一改标签立刻按新口径重判。
-_PORTRAIT_CACHE: Dict[str, tuple] = {}
+_PORTRAIT_CACHE = media_cache.TTLCache(default_ttl=600)
 
 
 def _is_web_client(request: Request) -> bool:
@@ -1502,15 +1449,14 @@ def _requested_size(request: Request) -> Tuple[int, int]:
 
 
 async def _scene_is_portrait(stash, item_id: str) -> bool:
-    """场景是否在 `POSTER_CROP_TAGS`（竖版海报标签）里 —— 决定竖版还是横版。"""
-    now = time.time()
+    """场景是否在 `POSTER_CROP_TAGS`（日本影片）里 —— 决定竖版还是横版。"""
     from .mapping.scene import _load_poster_crop_tags
 
     crop = {str(t).strip().lower() for t in (_load_poster_crop_tags() or [])}
     signature = tuple(sorted(crop))
     hit = _PORTRAIT_CACHE.get(item_id)
-    if hit and hit[0] > now and hit[1] == signature:
-        return hit[2]
+    if hit and hit[0] == signature:
+        return hit[1]
     portrait = False
     try:
         if crop:
@@ -1522,7 +1468,7 @@ async def _scene_is_portrait(stash, item_id: str) -> bool:
             portrait = bool(names & crop)
     except Exception as exc:  # noqa: BLE001 —— 判定失败按横版走
         log.debug("portrait check %s failed: %s", item_id, exc)
-    _PORTRAIT_CACHE[item_id] = (now + 600, signature, portrait)
+    _PORTRAIT_CACHE.put(item_id, (signature, portrait))
     return portrait
 
 
@@ -1580,7 +1526,7 @@ async def _image_fallback(stash, item_id: str, image_type: str
     if item_id.startswith("group-"):
         return generate_placeholder_icon("group")
     # tagitem（标签库条目）用窄版文字卡；其余（genre / 播放列表）用宽版，
-    # 与 上游 sjp 的 generate_filter_icon / generate_text_icon 分工一致。
+    # 与上游 sjp 的 generate_filter_icon / generate_text_icon 分工一致。
     icon = generate_filter_icon if item_id.startswith(("tagitem-", "filter-", "playlist-")) \
         else generate_text_icon
     raw = _raw_stash_id(item_id)
@@ -1653,7 +1599,7 @@ async def _playlist_cover_path(stash, item_id: str) -> Optional[str]:
 
 def _raw_stash_id(item_id: str) -> str:
     """`performer-123` / `person-123` / `person-performer-123` / `season-9-2`
-    → Stash 里的裸 id（season 取工作室 id，与 上游 sjp 一致）。"""
+    → Stash 里的裸 id（season 取工作室 id，与上游 sjp 一致）。"""
     for prefix in ("person-performer-", "performer-", "person-", "scene-", "studio-",
                    "series-", "season-", "group-", "genre-", "tagitem-", "playlist-"):
         if item_id.startswith(prefix):
@@ -1777,27 +1723,10 @@ def playback_payload(item_id: str, scene: Dict[str, Any],
             "DeliveryUrl": f"Subtitles/{idx + 1}/0/Stream.{caption_type}",
         })
 
-    media_source = {
-        "Id": item_id,
-        "Name": scene.get("title") or os.path.basename(path),
-        "Path": path,
-        "Protocol": "File",
-        "Type": "Default",
-        "Container": container,
-        "RunTimeTicks": int(duration * 10000000) if duration else 0,
-        "Size": int(file_size) if file_size else 0,
-        "Bitrate": bit_rate if bit_rate else 0,
-        "SupportsDirectPlay": True,
-        "SupportsDirectStream": True,
-        "SupportsTranscoding": False,
-        "MediaStreams": media_streams,
-        "DefaultAudioStreamIndex": 1,
-        "DefaultSubtitleStreamIndex": -1,
-        "IsRemote": False,
-        "DirectStreamUrl": f"/Videos/{item_id}/stream?static=true&MediaSourceId={item_id}",
-        "ETag": item_id,
-    }
-    apply_public_test_video(media_source, public_url)
+    media_source = media_source_builder.scene_media_source(
+        item_id=item_id, name=scene.get("title") or os.path.basename(path),
+        path=path, container=container, duration=duration, size=file_size,
+        bitrate=bit_rate, media_streams=media_streams, public_url=public_url)
     return {"MediaSources": [media_source], "PlaySessionId": f"session-{item_id}"}
 
 
@@ -1810,7 +1739,7 @@ async def playback_info(item_id: str, request: Request, user_id: str = ""):
     theme_payload = await theme_endpoints.playback_for_theme(item_id, request)
     if theme_payload is not None:
         return theme_payload
-    stash = _stash(request)
+    stash = stash_of(request)
     if not item_id.startswith("scene-"):
         # 非场景条目也回同形状（空 MediaStreams），别用 404 —— 客户端会当成播放不了
         return {"MediaSources": [{
@@ -1823,7 +1752,7 @@ async def playback_info(item_id: str, request: Request, user_id: str = ""):
     scene = data.get("findScene")
     if not scene:
         return JSONResponse({}, status_code=404)
-    return playback_payload(item_id, scene, public_test_video_url(_settings(request)))
+    return playback_payload(item_id, scene, public_test_video_url(settings_of(request)))
 
 
 # 上游 3xx 与「回什么 Content-Type」这类小工具放这里，供 stream / alist-d 共用
@@ -1907,14 +1836,14 @@ async def video_stream(item_id: str, request: Request, ext: str = ""):
     直链协议与页面不一致（https 页面 + http 直链 = 浏览器拦混合内容）时，
     自动往后落一级，绝不把浏览器会拦的地址丢给播放器。
     """
-    settings = _settings(request)
+    settings = settings_of(request)
     public_url = public_test_video_url(settings)
     if public_url:
         # 不只改 PlaybackInfo：直接请求真实流/下载/卡片预览也统一去公开测试片。
         return RedirectResponse(public_url, status_code=302)
     if item_id.startswith("preview-scene-"):
         return await theme_endpoints.stream_preview(item_id, request)
-    stash = _stash(request)
+    stash = stash_of(request)
     if not item_id.startswith("scene-"):
         return Response(status_code=404)
     raw = item_id.split("-", 1)[1]
@@ -1925,13 +1854,14 @@ async def video_stream(item_id: str, request: Request, ext: str = ""):
     mode = stream_link.mode_of(settings)
     if mode in ("alist", "cd2"):
         target, info = await stream_link.resolve(settings, request, stash, raw)
-        if target and not stream_link.scheme_mismatch(request, target):
-            log.info("直链直通 %s → %.140s（%s）", item_id, target,
-                     info.get("reason") or "ok")
-            return RedirectResponse(target, status_code=302)
+        if stream_link.should_redirect(request, settings, target):
+            log.info("直链直通 %s → %.140s（页面 %s / 基址 %s）", item_id, target,
+                     info.get("page_scheme"), info.get("base") or "-")
+            return stream_link.redirect_response(target)
         if target:
-            log.info("直链与页面协议不一致（页面 %s、直链 %.60s），回落",
-                     stream_link.page_scheme(request), target)
+            log.info("直链与页面协议不一致（页面 %s、直链 %.60s、策略 %s），回落",
+                     stream_link.page_scheme(request), target,
+                     stream_link.mixed_policy(settings))
         else:
             log.info("直链不可用，回落（%s）：%s", info.get("reason"), item_id)
 
@@ -1946,7 +1876,7 @@ async def video_stream(item_id: str, request: Request, ext: str = ""):
                 if target and not stream_link.scheme_mismatch(request, target):
                     # 直通：Location 原样给客户端（网盘 CDN 支持 Range，拖进度条照常）
                     code = resp.status_code if resp.status_code in (307, 308) else 302
-                    return RedirectResponse(target, status_code=code)
+                    return stream_link.redirect_response(target, code)
                 if target:
                     log.info("Stash 直链也是 http（页面 https），改走代理：%s", item_id)
                     await cm.__aexit__(None, None, None)
@@ -1969,7 +1899,7 @@ async def video_stream(item_id: str, request: Request, ext: str = ""):
 @router.get("/alist-d/{stash_path:path}")
 async def alist_download(stash_path: str, request: Request):
     """Alist 直接回字节（本地存储等不支持 302 的驱动）时，由本服务代取。"""
-    settings = _settings(request)
+    settings = settings_of(request)
     base = str(settings.get("ALIST_URL") or "").strip().rstrip("/")
     if not base:
         return Response(status_code=404)
@@ -2012,13 +1942,6 @@ async def item_download(item_id: str, request: Request):
 @router.get("/Sessions")
 async def sessions(request: Request):
     return []
-
-
-@router.post("/Sessions/Playing/Progress")
-@router.post("/Sessions/Playing")
-@router.post("/Sessions/Playing/Stopped")
-async def sessions_playing(request: Request):
-    return Response(status_code=204)
 
 
 @router.get("/{rest:path}")

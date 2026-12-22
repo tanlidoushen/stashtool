@@ -16,6 +16,7 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from ..request_params import settings_of
 
 log = logging.getLogger("stashtool.emby.homescreen")
 
@@ -31,10 +32,6 @@ _SCENE_FIELDS = (
 )
 
 
-def _settings(request: Request):
-    return request.app.state.settings
-
-
 async def _views(request: Request) -> List[Dict[str, Any]]:
     """当前媒体库磁贴（与 /Users/{uid}/Views 同一份，含公共模式过滤）。"""
     from ..router import _libraries  # 延迟导入，避免与 router 循环
@@ -45,9 +42,10 @@ async def _views(request: Request) -> List[Dict[str, Any]]:
 async def _recent_scenes(request: Request, parent_id: str, limit: int) -> List[Dict[str, Any]]:
     from .. import compat, runtime
     from ..mapping.scene import format_jellyfin_item
-    from ..router import _scene_scope, _stash
+    from ..request_params import stash_of
+    from ..router import _scene_scope
 
-    stash = _stash(request)
+    stash = stash_of(request)
     variables: Dict[str, Any] = {
         "filter": {"per_page": limit, "page": 1, "sort": "created_at", "direction": "DESC"}}
     scope = await _scene_scope(request, parent_id) if parent_id else {}

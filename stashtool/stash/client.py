@@ -56,16 +56,18 @@ class StashClient:
             await self._client.aclose()
 
     # -- graphql
-    async def query(self, query: str, variables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    async def query(self, query: str, variables: Optional[Dict[str, Any]] = None,
+                    *, timeout: Optional[float] = None) -> Dict[str, Any]:
         # 公共模式：给 findScenes 补上「屏蔽标签」的排除条件（响应层过滤是兜底）。
         from ..emby import public_filter
         if public_filter.is_public_request():
             query, variables = public_filter.prepare_query(query, variables)
         client = await self._get_client()
+        extra: Dict[str, Any] = {"timeout": timeout} if timeout else {}
         try:
             resp = await client.post(
                 self.graphql_url, json={"query": query, "variables": variables or {}},
-                headers=self._headers(),
+                headers=self._headers(), **extra,
             )
         except httpx.HTTPError as exc:
             raise StashError(f"connect failed: {exc}") from exc
@@ -97,6 +99,25 @@ class StashClient:
         return {
             "body": resp.content,
             "content_type": resp.headers.get("content-type", "image/jpeg"),
+        }
+
+    async def probe(self, path: str, limit: int = 4096) -> Optional[Dict[str, Any]]:
+        """只取头部一小段：判断某个产物文件在不在（Stash 对 HEAD 不一定支持）。
+
+        返回 `{status, length, content_type}`；请求本身失败返回 None（调用方别据此定罪）。
+        """
+        client = await self._get_client()
+        try:
+            resp = await client.get(
+                self.base + path,
+                headers={**self._headers(), "Range": f"bytes=0-{max(0, int(limit) - 1)}"})
+        except httpx.HTTPError as exc:
+            log.warning("[stash] probe %s 失败：%s", path, exc)
+            return None
+        return {
+            "status": resp.status_code,
+            "length": len(resp.content),
+            "content_type": resp.headers.get("content-type", ""),
         }
 
     async def open(self, path: str, headers: Optional[Dict[str, str]] = None,

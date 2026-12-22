@@ -49,7 +49,7 @@ class FakeStash:
         if "findTags" in query:
             tags = []
             if self.tag_found:
-                tags = [{"id": TAG_ID, "name": (variables or {}).get("n") or "Anal",
+                tags = [{"id": TAG_ID, "name": (variables or {}).get("n") or "示例标签A",
                          "scene_count": 200}]
             return {"findTags": {"tags": tags}}
         if "findScenes" in query:
@@ -205,7 +205,7 @@ class MiddlewareTests(unittest.TestCase):
         public_filter._reset()
         self.tmp = tempfile.TemporaryDirectory(prefix="stashtool-public-ban-")
         self.settings = Settings(self.tmp.name)
-        self.settings.update({"PUBLIC_MODE": True, "PUBLIC_BAN_TAGS": ["Anal"]})
+        self.settings.update({"PUBLIC_MODE": True, "PUBLIC_BAN_TAGS": ["示例标签A"]})
         self.stash = FakeStash()
         items = [
             {"Id": "scene-2", "Name": "被屏蔽"},
@@ -267,7 +267,7 @@ class MiddlewareTests(unittest.TestCase):
         self.client.get("/Items")
         tags = [c for c in self.stash.calls if "findTags" in c[0]]
         self.assertEqual(len(tags), 1, "同一个配置只该解析一次（15 分钟缓存）")
-        self.assertEqual(tags[0][1], {"n": "Anal"})
+        self.assertEqual(tags[0][1], {"n": "示例标签A"})
         scenes = [c for c in self.stash.calls if "findScenes" in c[0]]
         self.assertTrue(scenes and scenes[0][1] == {"t": [TAG_ID]})
 
@@ -293,10 +293,10 @@ class MiddlewareTests(unittest.TestCase):
 
     def test_changing_tags_recomputes(self):
         self.client.get("/Items")
-        self.settings.update({"PUBLIC_BAN_TAGS": ["Anal", "TagB"]})
+        self.settings.update({"PUBLIC_BAN_TAGS": ["示例标签A", "示例标签B"]})
         self.client.get("/Items")
         names = [c[1]["n"] for c in self.stash.calls if "findTags" in c[0]]
-        self.assertEqual(names, ["Anal", "Anal", "TagB"])
+        self.assertEqual(names, ["示例标签A", "示例标签A", "示例标签B"])
 
 
 class BypassTests(unittest.TestCase):
@@ -316,9 +316,8 @@ class SettingsTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="stashtool-public-ban-cfg-")
         try:
             settings = Settings(tmp.name)
-            # 中英文混排、大小写重复、空项都要归一化；大小写不同的同名标签只留一个
-            settings.update({"PUBLIC_BAN_TAGS": " Anal ，TagB,anal,,  "})
-            self.assertEqual(settings.get("PUBLIC_BAN_TAGS"), ["Anal", "TagB"])
+            settings.update({"PUBLIC_BAN_TAGS": " 示例标签A ，Anal,anal,,  "})
+            self.assertEqual(settings.get("PUBLIC_BAN_TAGS"), ["示例标签A", "Anal"])
             settings.update({"PUBLIC_BAN_TAGS": []})
             self.assertEqual(settings.get("PUBLIC_BAN_TAGS"), [])
             with self.assertRaises(ValueError):

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
+from .. import media_source as media_source_builder
+from ..request_params import settings_of
 
 router = APIRouter()
 
@@ -113,16 +115,12 @@ SYSTEM_CONFIGURATION = {
 }
 
 
-def _settings(request: Request):
-    return request.app.state.settings
-
-
 def _port(request: Request) -> int:
     return int(request.url.port or 8096)
 
 
 def _config_dir(request: Request) -> str:
-    return str(_settings(request).config_dir)
+    return str(settings_of(request).config_dir)
 
 
 @router.get("/Devices")
@@ -242,20 +240,14 @@ async def system_configuration_encoding(request: Request):
 async def playback_info_empty(request: Request):
     """不带条目 id 的 PlaybackInfo：上游 sjp 回 `src1` 空 MediaSource 而不是空 Items。"""
     return {
-        "MediaSources": [{
-            "Id": "src1", "Protocol": "File", "MediaStreams": [],
-            "SupportsDirectPlay": True, "SupportsTranscoding": False,
-            "IsRemote": False, "Type": "Default", "SupportsDirectStream": True,
-            "DirectStreamUrl": "/Videos//stream?static=true&MediaSourceId=src1",
-            "ETag": "src1", "DefaultAudioStreamIndex": 1, "DefaultSubtitleStreamIndex": -1,
-        }],
+        "MediaSources": [media_source_builder.empty_media_source()],
         "PlaySessionId": "session-1",
     }
 
 
 @router.get("/System/Configuration")
 async def system_configuration(request: Request):
-    settings = _settings(request)
+    settings = settings_of(request)
     port = _port(request)
     cfg = dict(SYSTEM_CONFIGURATION)
     cfg["PublicPort"] = port
@@ -407,7 +399,7 @@ async def user_avatar(request: Request, user_id: str = ""):
 
     from ...emby.util.images import generate_filter_icon
 
-    settings = _settings(request)
+    settings = settings_of(request)
     path = os.path.join(str(settings.config_dir), "stash_icon.svg")
     try:
         if os.path.isfile(path) and os.path.getsize(path) > 100:
@@ -428,6 +420,6 @@ async def user_avatar(request: Request, user_id: str = ""):
 @router.get("/UserSettings/{user_id}")
 @router.post("/UserSettings/{user_id}")
 @router.get("/Users/{user_id}/Settings")
-async def user_settings(user_id: str, request: Request):
+async def usersettings_of(user_id: str, request: Request):
     """上游 sjp 回 `{}`（Emby 网页端把它当用户偏好容器，形状错了会判定登录失效）。"""
     return {}

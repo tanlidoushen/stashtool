@@ -1,0 +1,26 @@
+/* 公共模式图片遮罩（docs/90 §26）：与 Emby 网页端 `public-mode-mask` 同款观感。
+   只改 CSS 显示：原图不重编码、不进缓存，关掉开关下一轮轮询（≤15 秒）就恢复。
+   只遮「内容图」：场景封面/剧照、演员头像/写真；厂牌 logo、国旗、链接图标不遮。 */
+body.sdb-public-mask .sdb-card-img,
+body.sdb-public-mask .sdb-perf-avatar > img:not(.sdb-perf-flag),
+body.sdb-public-mask .sdb-perf-photo-main img,
+body.sdb-public-mask .sdb-perf-thumb img,
+body.sdb-public-mask .sdb-scn-photo-main img,
+body.sdb-public-mask .sdb-scn-thumb img,
+body.sdb-public-mask .sdb-scn-perf img,
+body.sdb-public-mask .sdb-studio-avatar img {
+  filter: blur(14px) brightness(.68) !important;
+  transform: scale(1.06);
+}
+
+/* 模糊边上会露出白边/透底，容器裁掉一点 */
+body.sdb-public-mask .sdb-card-media,
+body.sdb-public-mask .sdb-perf-avatar,
+body.sdb-public-mask .sdb-perf-photo-main,
+body.sdb-public-mask .sdb-perf-thumb,
+body.sdb-public-mask .sdb-scn-photo-main,
+body.sdb-public-mask .sdb-scn-thumb,
+body.sdb-public-mask .sdb-scn-perf,
+body.sdb-public-mask .sdb-studio-avatar {
+  overflow: hidden;
+}

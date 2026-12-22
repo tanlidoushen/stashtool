@@ -15,7 +15,7 @@
 import { global, doc } from './env.js';
 
 // 诊断用版本号：真机排查时和 dist 的 *.sha256 对照，确认跑的是哪一版
-var BUILD = "cp7";
+var BUILD = "cp8";
 
 var STYLE_ID = "stashCardPreviewStyle";
 
@@ -30,10 +30,11 @@ var DEFAULTS = {
     // mp4 | webp | auto（auto = 先放 mp4，出错再退 webp）；服务端开关优先
     mode: "mp4",
     enabled: true,
-    // 触屏「点一下」起播时带声音（预览片有 AAC 音轨）；鼠标悬停/自动播始终静音
-    soundOnTap: true,
-    // 鼠标停多久再开始拉预览：快速划过一屏卡片时一个字节都不下载
-    hoverDelayMs: 260,
+    // 预览是否出声：鼠标悬停与触屏点按同一个开关（mp4 才有音轨）。
+    // 服务端 CARD_PREVIEW_SOUND（「公共模式 → 卡片预览 → 出声」）优先级更高。
+    sound: true,
+    // 鼠标停多久再开始拉预览：0 = 立刻起播（悬停即出画面，不再先等一段）
+    hoverDelayMs: 0,
     // 触屏：按下到松手超过这个时长就不算「点一下」（按住不放不动它）
     tapMaxMs: 600,
     // 触屏：按下到松手的位移超过它当滑动，不算「点一下」
@@ -59,8 +60,8 @@ var state = {
     failed: new Map(),  // itemId → 失败时刻
     suppressClickBefore: 0,
     config: null,
-    // 服务端开关（15-server.js 从 /PublicMode/Configuration 拉）：预览源 + 公共模式强制 WebP
-    server: { mode: "", publicWebp: false }
+    // 服务端开关（15-server.js 从 /PublicMode/Configuration 拉）：预览源 + 公共模式强制 WebP + 是否出声
+    server: { mode: "", publicWebp: false, sound: null }
 };
 
 function log(message) {

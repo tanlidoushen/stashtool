@@ -5,7 +5,7 @@
   var doc = global.document;
 
   // src/stash-card-preview/10-constants.js
-  var BUILD = "cp7";
+  var BUILD = "cp8";
   var STYLE_ID = "stashCardPreviewStyle";
   var STORE_KEY = "stashtool.cardPreview";
   var ITEM_RE = /\/items\/(scene-[^/?#"'\s)]+)\/images\//i;
@@ -13,10 +13,11 @@
     // mp4 | webp | auto（auto = 先放 mp4，出错再退 webp）；服务端开关优先
     mode: "mp4",
     enabled: true,
-    // 触屏「点一下」起播时带声音（预览片有 AAC 音轨）；鼠标悬停/自动播始终静音
-    soundOnTap: true,
-    // 鼠标停多久再开始拉预览：快速划过一屏卡片时一个字节都不下载
-    hoverDelayMs: 260,
+    // 预览是否出声：鼠标悬停与触屏点按同一个开关（mp4 才有音轨）。
+    // 服务端 CARD_PREVIEW_SOUND（「公共模式 → 卡片预览 → 出声」）优先级更高。
+    sound: true,
+    // 鼠标停多久再开始拉预览：0 = 立刻起播（悬停即出画面，不再先等一段）
+    hoverDelayMs: 0,
     // 触屏：按下到松手超过这个时长就不算「点一下」（按住不放不动它）
     tapMaxMs: 600,
     // 触屏：按下到松手的位移超过它当滑动，不算「点一下」
@@ -46,8 +47,8 @@
     // itemId → 失败时刻
     suppressClickBefore: 0,
     config: null,
-    // 服务端开关（15-server.js 从 /PublicMode/Configuration 拉）：预览源 + 公共模式强制 WebP
-    server: { mode: "", publicWebp: false }
+    // 服务端开关（15-server.js 从 /PublicMode/Configuration 拉）：预览源 + 公共模式强制 WebP + 是否出声
+    server: { mode: "", publicWebp: false, sound: null }
   };
   function log(message) {
     if (global.console && global.console.log) {
@@ -125,9 +126,12 @@
       }
     }
     result.mode = normalizeMode(result.mode) || "mp4";
+    if (result.sound === void 0 && result.soundOnTap !== void 0) result.sound = result.soundOnTap;
+    delete result.soundOnTap;
     if (server.publicWebp) result.mode = "webp";
     result.enabled = result.enabled !== false && result.enabled !== "false";
-    result.soundOnTap = result.soundOnTap !== false && result.soundOnTap !== "false";
+    result.sound = result.sound !== false && result.sound !== "false";
+    if (server.sound === true || server.sound === false) result.sound = server.sound;
     result.hoverDelayMs = nonNegative(result.hoverDelayMs, DEFAULTS.hoverDelayMs);
     result.tapMaxMs = positive(result.tapMaxMs, DEFAULTS.tapMaxMs);
     result.touchMoveCancelPx = nonNegative(result.touchMoveCancelPx, DEFAULTS.touchMoveCancelPx);
@@ -181,6 +185,8 @@
     var previous = state.server.publicWebp;
     state.server.mode = normalizeMode2(config2 && config2.CardPreviewMode);
     state.server.publicWebp = !!(config2 && config2.CardPreviewPublicWebp);
+    var sound = config2 && config2.CardPreviewSound;
+    state.server.sound = sound === true || sound === false ? sound : null;
     if (state.server.publicWebp && !previous) {
       log("公共模式已开启：卡片预览固定用动画 WebP");
     }
@@ -460,7 +466,7 @@
       settle(false);
     }, timeoutMs);
   }
-  function start(card, itemId, fromTouch) {
+  function start(card, itemId) {
     var cfg = config();
     if (!cfg.enabled) return false;
     if (!itemId || failedRecently(itemId)) return false;
@@ -468,7 +474,7 @@
     if (!host) return false;
     ensureStyles();
     clearCurrent();
-    var audible = !!fromTouch && cfg.soundOnTap;
+    var audible = !!cfg.sound;
     begin(card, itemId, host, cfg.mode === "auto" ? "mp4" : cfg.mode, cfg, itemBase(card), audible);
     return true;
   }
@@ -505,12 +511,18 @@
       return;
     }
     if (state.hoverTimer) clearTimeout(state.hoverTimer);
+    state.hoverTimer = 0;
     state.hoverCard = card;
+    var delay = config().hoverDelayMs;
+    if (delay <= 0) {
+      if (start(card, itemId)) watchCurrent();
+      return;
+    }
     state.hoverTimer = setTimeout(function() {
       state.hoverTimer = 0;
       if (state.hoverCard !== card) return;
       if (start(card, itemId)) watchCurrent();
-    }, config().hoverDelayMs);
+    }, delay);
   }
   function onPointerOut(event) {
     if (event.pointerType === "touch") return;
@@ -559,7 +571,7 @@
       stop();
       return;
     }
-    if (!start(card, itemId, true)) {
+    if (!start(card, itemId)) {
       stop();
       return;
     }

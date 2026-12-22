@@ -1,5 +1,82 @@
 [
   {
+    "id": "avdb-boot",
+    "dist": "avdb-home.boot.js",
+    "entryName": "AVDB 启动器",
+    "description": "给 AVDB 核心下发配置并初始化（不依赖 AVDB 后端）（已开 ExtraFanart/ActorStills）",
+    "bytes": 5233,
+    "lines": 177,
+    "sha256": "f79641e9e87ba35726f9da5c3d1f0e3ce79d2c11baf600dd98a2c68932f3251a",
+    "source": "assets/avdb-home/avdb-home.boot.js",
+    "inputs": 6
+  },
+  {
+    "id": "avdb-core",
+    "dist": "AvdbMagicToolsClient.js",
+    "entryName": "AVDB 共享核心",
+    "description": "Avdb Magic Tools 共享客户端核心（路由/生命周期/图片队列），每日推荐与演员墙共用",
+    "bytes": 38185,
+    "lines": 1184,
+    "sha256": "96bddd153c77b5c4a213aeffbbdfeea4e583711e1df15064ec8deec3b01c43fd",
+    "source": "assets/avdb-home/AvdbMagicToolsClient.js",
+    "inputs": 14
+  },
+  {
+    "id": "avdb-daily",
+    "dist": "AvdbMagicToolsDailyRecommendFeature.js",
+    "entryName": "AVDB 每日推荐",
+    "description": "首页每日推荐横幅（SJP 改：只取有封面的影片）",
+    "bytes": 115358,
+    "lines": 2258,
+    "sha256": "b81064f63912b7cd55e24e459d0853457328496a62d7ead51cfef3b600ac2063",
+    "source": "assets/avdb-home/AvdbMagicToolsDailyRecommendFeature.js",
+    "inputs": 19
+  },
+  {
+    "id": "avdb-actor-wall",
+    "dist": "AvdbMagicToolsActorWallFeature.js",
+    "entryName": "AVDB 演员墙",
+    "description": "首页演员墙（SJP 改：排除无头像与男演员）",
+    "bytes": 26982,
+    "lines": 690,
+    "sha256": "1dbc62bb1106eda263e6751e805c653023f10614d0750e40a4932be3f786ec65",
+    "source": "assets/avdb-home/AvdbMagicToolsActorWallFeature.js",
+    "inputs": 7
+  },
+  {
+    "id": "avdb-extra-fanart",
+    "dist": "AvdbMagicToolsExtraFanartFeature.js",
+    "entryName": "AVDB 影片剧照",
+    "description": "详情页「剧照」横条：本代理 Items/{id}/ExtraFanart 回 Backdrop 列表，卡片尺寸同步章节卡片",
+    "bytes": 22612,
+    "lines": 647,
+    "sha256": "d27728775913773d16b9e72f15b4a7ece0a71e09f4ec8e36cb51798047d34ad5",
+    "source": "assets/avdb-home/AvdbMagicToolsExtraFanartFeature.js",
+    "inputs": 8
+  },
+  {
+    "id": "avdb-actor-stills",
+    "dist": "AvdbMagicToolsActorStillsFeature.js",
+    "entryName": "AVDB 演员写真",
+    "description": "演员详情页「写真」网格：服务端桥接本地 avdb 的 jalbum 索引，客户端不接触 key",
+    "bytes": 34410,
+    "lines": 937,
+    "sha256": "a726102d2501f8b9f6728d798b07421c31e35c80389ea9cb53f52eed5771456b",
+    "source": "assets/avdb-home/AvdbMagicToolsActorStillsFeature.js",
+    "inputs": 9
+  },
+  {
+    "id": "sjp-javdb",
+    "dist": "sjp-javdb.js",
+    "entryName": "SJP JavDB 评论",
+    "description": "详情页 JavDB 评论 / 相关清单（Emby 原生分区样式，数据走 Plugins/JavdbTool）",
+    "bytes": 36424,
+    "lines": 1086,
+    "sha256": "4484922d402bedd39fc5200758cfd01b5a6f7379d8e657db6f5a146a9c550cb5",
+    "source": "assets/javdb/sjp-javdb.js",
+    "inputs": 11
+  },
+  {
     "id": "preview-timeline",
     "dist": "sjp-preview-timeline.js",
     "entryName": "SJP 预览时间轴",
@@ -11,28 +88,6 @@
     "inputs": 15
   },
   {
-    "id": "public-mode-mask",
-    "dist": "public-mode-mask.js",
-    "entryName": "公共模式模糊遮罩",
-    "description": "公共模式下用 CSS 模糊并压暗网页中的封面、剧照和详情图；只改显示，不处理原图",
-    "bytes": 3355,
-    "lines": 104,
-    "sha256": "fcca7767715709c6f82a53928f6d076a92b5fd59799d5f552b2b231264e1b468",
-    "source": "src/public-mode-mask/main.js",
-    "inputs": 1
-  },
-  {
-    "id": "stash-card-preview",
-    "dist": "stash-card-preview.js",
-    "entryName": "Stash 卡片预览",
-    "description": "场景卡片悬停 / 触屏点一下原地播放 Stash 动画预览（一直循环，再点进详情），mp4 / webp 可切：StashCardPreview.setMode(\"webp\")",
-    "bytes": 21384,
-    "lines": 661,
-    "sha256": "961f31ed971d690d58ffff1ffd13994ed2cf05703542885edcfaa36f8ed43f70",
-    "source": "src/stash-card-preview/main.js",
-    "inputs": 9
-  },
-  {
     "id": "stash-gesture",
     "dist": "stash-gesture.js",
     "entryName": "Stash 客户端手势",
@@ -42,5 +97,27 @@
     "sha256": "ef5e7bc5635568dd7ca1c69ce21269907666f98b6e2ad2d3f4a554d381fca0bb",
     "source": "assets/stash-gesture/stashgesture-plugins.js",
     "inputs": 7
+  },
+  {
+    "id": "stash-card-preview",
+    "dist": "stash-card-preview.js",
+    "entryName": "Stash 卡片预览",
+    "description": "场景卡片悬停 / 触屏点一下原地播放 Stash 动画预览（一直循环，再点进详情），mp4 / webp 可切：StashCardPreview.setMode(\"webp\")",
+    "bytes": 21935,
+    "lines": 673,
+    "sha256": "4cad141dd4585460c62b4274fec444ead297568083470f293e6e847c94beb8c5",
+    "source": "src/stash-card-preview/main.js",
+    "inputs": 9
+  },
+  {
+    "id": "public-mode-mask",
+    "dist": "public-mode-mask.js",
+    "entryName": "公共模式模糊遮罩",
+    "description": "公共模式下用 CSS 模糊并压暗网页中的封面、剧照和详情图；只改显示，不处理原图",
+    "bytes": 3355,
+    "lines": 104,
+    "sha256": "fcca7767715709c6f82a53928f6d076a92b5fd59799d5f552b2b231264e1b468",
+    "source": "src/public-mode-mask/main.js",
+    "inputs": 1
   }
 ]

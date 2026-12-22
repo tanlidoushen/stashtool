@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from ..request_params import paging, settings_of
 
 from .. import runtime
 from ... import library_paths
@@ -58,23 +59,11 @@ def _scene_fields() -> str:
 
 # ------------------------------------------------------------------ 参数/条目
 
-def _paging(request: Request, default_limit: int) -> Tuple[int, int]:
-    """(limit, start_index)；大小写两种拼写都收（Jellyfin 用 startIndex，Emby 用小写 limit）。"""
+def _max_page() -> int:
     try:
-        start_index = max(0, int(request.query_params.get("startIndex")
-                                 or request.query_params.get("StartIndex") or 0))
+        return int(runtime.MAX_PAGE_SIZE or 200)
     except (TypeError, ValueError):
-        start_index = 0
-    try:
-        limit = int(request.query_params.get("limit") or request.query_params.get("Limit")
-                    or default_limit)
-    except (TypeError, ValueError):
-        limit = default_limit
-    try:
-        max_page = int(runtime.MAX_PAGE_SIZE or 200)
-    except (TypeError, ValueError):
-        max_page = 200
-    return max(1, min(limit, max_page)), start_index
+        return 200
 
 
 def _items_for(scenes: List[Dict[str, Any]], parent_id: str = "stash-scenes") -> List[Dict[str, Any]]:
@@ -357,8 +346,12 @@ async def _instant_mix_for(request: Request, item_id: str, limit: int, start_ind
 @router.get("/Items/{item_id}/Similar")
 @router.get("/Users/{user_id}/Items/{item_id}/Similar")
 async def endpoint_similar(item_id: str, request: Request, user_id: str = ""):
+    # 32hex 库磁贴 GUID（THRU3D_GUID_IDS）要还原成 clib-*/stash-* 才能命中容器分支
+    from ..router import _resolve_library_id
+
+    item_id = _resolve_library_id(request, item_id)
     if item_id.startswith("scene-"):
-        limit, start = _paging(request, int(runtime.DEFAULT_PAGE_SIZE or 50))
+        limit, start = paging(request, int(runtime.DEFAULT_PAGE_SIZE or 50), max_limit=_max_page())
         return JSONResponse(await _similar_scenes_for(item_id.split("-", 1)[1].split("-")[0],
                                                       limit, start))
 
@@ -374,7 +367,11 @@ async def endpoint_similar(item_id: str, request: Request, user_id: str = ""):
 @router.get("/Items/{item_id}/InstantMix")
 @router.get("/Users/{user_id}/Items/{item_id}/InstantMix")
 async def endpoint_instant_mix(item_id: str, request: Request, user_id: str = ""):
-    limit, start = _paging(request, int(runtime.DEFAULT_PAGE_SIZE or 50))
+    # 同上：GUID 库 id 还原后 `_instant_mix_for` 才会按库范围抽，而不是全库随机
+    from ..router import _resolve_library_id
+
+    item_id = _resolve_library_id(request, item_id)
+    limit, start = paging(request, int(runtime.DEFAULT_PAGE_SIZE or 50), max_limit=_max_page())
     return JSONResponse(await _instant_mix_for(request, item_id, limit, start))
 
 
@@ -385,5 +382,5 @@ async def endpoint_suggestions(request: Request):
     Jellyfin 把它定义为个性化推荐（官方服务端按观看历史算）。代理没有观看
     历史模型，「最近添加」是诚实的填充，够 Streamyfin / Roku 把推荐轨渲染出来。
     """
-    limit, start = _paging(request, 20)
+    limit, start = paging(request, 20, max_limit=_max_page())
     return JSONResponse(await _paged_scenes(None, None, "created_at", "DESC", limit, start))

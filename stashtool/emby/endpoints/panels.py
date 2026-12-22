@@ -24,6 +24,8 @@ from urllib.parse import unquote
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from .. import item_query
+from ..request_params import paging, settings_of, stash_of
 
 from .. import runtime
 from ... import library_filters, library_paths
@@ -45,10 +47,6 @@ _GLOBAL_PARENT_IDS = {"", "stash-scenes", "scenes"}
 
 # ------------------------------------------------------------------ helpers
 
-def _settings(request: Request):
-    return request.app.state.settings
-
-
 def _param(request: Request, *names: str, default: str = "") -> str:
     """按顺序取第一个存在的查询参数；大小写两种写法都认（照 sjp）。"""
     for name in names:
@@ -68,14 +66,6 @@ def _int_param(request: Request, *names: str, default: int = 0) -> int:
         return default
 
 
-def _paging(request: Request, default_limit: int, max_limit: int) -> Tuple[int, int]:
-    """(StartIndex, Limit)；Limit 缺省 default_limit、封顶 max_limit（Emby 口径）。"""
-    start = max(0, _int_param(request, "StartIndex", "startIndex", default=0))
-    raw = _param(request, "Limit", "limit")
-    limit = min(_int_param(request, "Limit", "limit", default=default_limit), max_limit) if raw else default_limit
-    return start, max(1, limit)
-
-
 def _folder_sort(request: Request, kind: str = "performer") -> Tuple[str, str]:
     """演员/工作室面板排序：客户端 SortBy/SortOrder → Stash 字段，默认按名升序。
 
@@ -88,107 +78,19 @@ def _folder_sort(request: Request, kind: str = "performer") -> Tuple[str, str]:
             sort_direction(order))
 
 
-async def _tag_id_by_name(name: str) -> Optional[str]:
-    """标签名 → Stash tag id（EQUALS 精确匹配，再按大小写不敏感兜一次）。"""
-    if not name:
-        return None
-    res = await stash_query(
-        """query FindTag($n: String!) {
-            findTags(tag_filter: {name: {value: $n, modifier: EQUALS}}, filter: {per_page: 5}) {
-                tags { id name }
-            }
-        }""",
-        {"n": name},
-    )
-    tags = ((res or {}).get("data", {}).get("findTags") or {}).get("tags") or []
-    match = next((t for t in tags if (t.get("name") or "").strip().lower() == name.strip().lower()), None)
-    return (match or {}).get("id")
-
-
-def _custom_library(request: Request, lib_id: str) -> Optional[Dict[str, Any]]:
-    for lib in _settings(request).get("CUSTOM_LIBRARIES") or []:
-        if isinstance(lib, dict) and str(lib.get("id") or "").lower() == lib_id.lower():
-            return lib
-    return None
-
-
-_LIB_ENTITY_QUERY = {
-    "tag": ("findTags", "tags", "tag_filter"),
-    "performer": ("findPerformers", "performers", "performer_filter"),
-    "studio": ("findStudios", "studios", "studio_filter"),
-    "movie": ("findMovies", "movies", "movie_filter"),
-    "gallery": ("findGalleries", "galleries", "gallery_filter"),
-}
-
-
-async def _resolve_library_entity(kind: str, name: str) -> Optional[str]:
-    """自定义库筛选条件里的「名字 → id」（旧配置只存标签名时用）。"""
-    spec = _LIB_ENTITY_QUERY.get(kind)
-    label = str(name or "").strip()
-    if not spec or not label:
-        return None
-    finder, plural, arg = spec
-    res = await stash_query(
-        f"query($n: String!) {{ {finder}({arg}: {{name: {{value: $n, modifier: EQUALS}}}})"
-        f" {{ {plural} {{ id name }} }} }}", {"n": label})
-    rows = ((res or {}).get("data", {}).get(finder) or {}).get(plural) or []
-    match = next((r for r in rows
-                  if str(r.get("name") or "").strip().casefold() == label.casefold()), None)
-    return str(match["id"]) if match and match.get("id") is not None else None
-
-
-def _filter_resolver():
-    return _resolve_library_entity
-
-
 async def scene_filter_clause_for_parent(request: Request, parent_id: Optional[str]):
     """ParentId → Stash `scene_filter:` 子句 + 变量；全局/未知返回 (None, None)。
 
-    与 sjp `query_helpers.scene_filter_clause_for_parent` 等价，只是 id 体系
-    换成 stashtool 的（条目 id 前缀 + tag-<名字> + clib-<配置 id>）。
+    32hex 库磁贴 GUID（THRU3D_GUID_IDS）先还原成可读库 id，再交给
+    item_query.scope_clause（与 router 的 `_scene_scope` 同一套前缀/自定义库口径）。
     """
     if not parent_id or parent_id in _GLOBAL_PARENT_IDS:
         return None, None
+    from ..router import _resolve_library_id
 
-    if parent_id.startswith(("performer-", "person-")):
-        pid = parent_id.split("-", 1)[1]
-        return ("scene_filter: {performers: {value: $ids, modifier: INCLUDES}}",
-                {"ids": [pid]})
-    if parent_id.startswith("studio-"):
-        return ("scene_filter: {studios: {value: $ids, modifier: INCLUDES}}",
-                {"ids": [parent_id.split("-", 1)[1]]})
-    if parent_id.startswith("group-"):
-        # Stash 的合集在 scene_filter 里叫 movies
-        return ("scene_filter: {movies: {value: $ids, modifier: INCLUDES}}",
-                {"ids": [parent_id.split("-", 1)[1]]})
-    if parent_id.startswith("tagitem-"):
-        return ("scene_filter: {tags: {value: $ids, modifier: INCLUDES}}",
-                {"ids": [parent_id.split("-", 1)[1]]})
+    parent_id = _resolve_library_id(request, parent_id)
+    return await item_query.scope_clause(stash_of(request), settings_of(request), parent_id)
 
-    if parent_id.startswith("clib-"):
-        # 自定义媒体库：筛选条件与 Stash「已保存筛选器」同构，整体作为
-        # `SceneFilterType` 变量传下去（只有这一条路，不再分标签/路径两支）。
-        lib = _custom_library(request, parent_id)
-        if not lib:
-            return None, None
-        if library_filters.is_container(lib):
-            # 演员/工作室/合集型库不是场景父级
-            return None, None
-        scope = await library_filters.to_graphql(
-            library_filters.filter_of(lib), "scenes", _filter_resolver())
-        if not scope:
-            return None, None
-        return "scene_filter: $sf", {"sf": scope}
-
-    if not parent_id.startswith("tag-"):
-        return None, None
-
-    # 标签库（旧 tag-<标签名> 磁贴，客户端会 URL 编码）：按标签名直查
-    name = unquote(parent_id[4:])
-    tid = await _tag_id_by_name(name)
-    if not tid:
-        return None, None
-    return "scene_filter: {tags: {value: $ids, modifier: INCLUDES}}", {"ids": [tid]}
 
 
 def _filter_exclude_set_lower() -> set:
@@ -325,7 +227,7 @@ async def endpoint_years(request: Request):
     """年份筛选面板：Items 只有 `{"Name": "2026"}`（Emby 不带 Id，客户端原样发 Years=）。"""
     parent_id = _param(request, "ParentId", "parentId")
     order = (_param(request, "SortOrder", "sortOrder") or "Descending").strip().lower()
-    start, limit = _paging(request, default_limit=100, max_limit=100)
+    limit, start = paging(request, 100, max_limit=100)
     try:
         clause, cvars = await scene_filter_clause_for_parent(request, parent_id)
         if clause:
@@ -355,7 +257,8 @@ async def endpoint_tags(request: Request):
     """标签行：Id = `tag-<stash tag id>`，客户端回传成 TagIds。默认 1000 条、升序。"""
     parent_id = _param(request, "ParentId", "parentId")
     order = (_param(request, "SortOrder", "sortOrder") or "Ascending").strip().lower()
-    start, limit = _paging(request, default_limit=1000, max_limit=5000)
+    limit, start = paging(request, 1000, max_limit=5000)
+    search_term = _param(request, "searchTerm", "SearchTerm").strip().casefold()
     try:
         clause, cvars = await scene_filter_clause_for_parent(request, parent_id)
         excludes = _filter_exclude_set_lower()
@@ -382,6 +285,8 @@ async def endpoint_tags(request: Request):
 
         entries = [(tid, name) for tid, name in seen.items()
                    if name and name.lower() not in excludes]
+        if search_term:
+            entries = [(tid, name) for tid, name in entries if search_term in name.casefold()]
         entries.sort(key=lambda kv: kv[1].lower(), reverse=(order == "descending"))
         items = [
             {"Name": name, "Id": f"tag-{tid}", "ServerId": runtime.SERVER_ID,
@@ -402,6 +307,8 @@ async def endpoint_tags(request: Request):
 # ------------------------------------------------------------------ /Genres
 
 def _genre_item(tag_id: str, name: str) -> Dict[str, Any]:
+    # 上游 sjp（生产 sjp）的 /Genres 没有 ChildCount：本项目要求与上游 sjp 结构一致
+    # （compare_sjp 会红）。Thru3D 的类型选择器拿不到计数只显示 -1，不影响可用性。
     return {
         "Name": name,
         "Id": f"genre-{tag_id}",
@@ -416,8 +323,15 @@ def _genre_item(tag_id: str, name: str) -> Dict[str, Any]:
 @router.get("/Genres")
 @router.get("/MusicGenres")
 async def endpoint_genres(request: Request):
-    """Stash 标签 → Genre 项；带 ParentId 时只列该父级场景实际含有的标签。"""
+    """Stash 标签 → Genre 项；带 ParentId 时只列该父级场景实际含有的标签。
+
+    分页/搜索按 Emby 口径：Thru3D 的类型选择器一页 48 条并带 `SearchTerm`，
+    以前整份回（3060 条）且忽略搜索，翻页会重复追加、搜索框点了没反应。
+    默认仍回整份（Yamby 这类不带 Limit 的客户端行为不变）。
+    """
     parent_id = _param(request, "ParentId", "parentId")
+    limit, start = paging(request, 5000, max_limit=5000)
+    search_term = _param(request, "searchTerm", "SearchTerm").strip().casefold()
     try:
         clause, cvars = await scene_filter_clause_for_parent(request, parent_id)
 
@@ -431,17 +345,21 @@ async def endpoint_genres(request: Request):
                 for t in s.get("tags") or []:
                     if t.get("id"):
                         seen[str(t["id"])] = t.get("name") or ""
-            items = [_genre_item(tid, name)
-                     for tid, name in sorted(seen.items(), key=lambda kv: kv[1])]
         else:
             q = """query { findTags(filter: {per_page: -1, sort: "name", direction: ASC}) {
                 tags { id name scene_count } } }"""
             res = await stash_query(q)
             tags = ((res or {}).get("data", {}).get("findTags") or {}).get("tags") or []
-            items = [_genre_item(str(t["id"]), t.get("name") or "")
-                     for t in tags if t.get("id") and (t.get("scene_count") or 0) > 0]
+            seen = {str(t["id"]): (t.get("name") or "") for t in tags
+                    if t.get("id") and (t.get("scene_count") or 0) > 0}
 
-        return JSONResponse({"Items": items, "TotalRecordCount": len(items), "StartIndex": 0},
+        entries = [(tid, name) for tid, name in sorted(seen.items(), key=lambda kv: kv[1])]
+        if search_term:
+            entries = [(tid, name) for tid, name in entries if search_term in name.casefold()]
+        page = entries[start:start + limit]
+        items = [_genre_item(tid, name) for tid, name in page]
+
+        return JSONResponse({"Items": items, "TotalRecordCount": len(entries), "StartIndex": start},
                             headers=_PANEL_NO_STORE)
     except Exception as e:
         log.error("Genres 面板失败（ParentId=%s）：%s", parent_id, e)
@@ -458,8 +376,8 @@ _GENDER_VALUES = {"MALE", "FEMALE", "TRANSGENDER_MALE", "TRANSGENDER_FEMALE",
 @router.get("/Persons")
 async def endpoint_persons(request: Request):
     """演员列表：支持 searchTerm / Filters=IsFavorite / ExcludeGender / RequireImage。"""
-    start, limit = _paging(request, default_limit=int(runtime.DEFAULT_PAGE_SIZE or 50),
-                           max_limit=int(runtime.MAX_PAGE_SIZE or 200))
+    limit, start = paging(request, int(runtime.DEFAULT_PAGE_SIZE or 50),
+                          max_limit=int(runtime.MAX_PAGE_SIZE or 200))
 
     # 「参数存在但为空」= 搜索结果为空（Swiftfin 的搜索页会发 searchTerm=）；
     # 「参数不存在」= 演员库浏览，列出全部。
@@ -550,8 +468,8 @@ def _studio_item(studio_id: str, name: str) -> Dict[str, Any]:
 @router.get("/Studios")
 async def endpoint_studios(request: Request):
     """片商列表；带 ParentId 时只列该父级场景出现过的片商。"""
-    start, limit = _paging(request, default_limit=int(runtime.DEFAULT_PAGE_SIZE or 50),
-                           max_limit=int(runtime.MAX_PAGE_SIZE or 200))
+    limit, start = paging(request, int(runtime.DEFAULT_PAGE_SIZE or 50),
+                          max_limit=int(runtime.MAX_PAGE_SIZE or 200))
     parent_id = _param(request, "ParentId", "parentId")
     sort, direction = _folder_sort(request, "studio")
     try:

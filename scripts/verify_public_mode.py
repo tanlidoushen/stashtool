@@ -96,8 +96,9 @@ class PublicModeTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), {
             "Enabled": True, "ImageMask": True, "TestVideo": True,
-            # 卡片预览源与「公共模式强制 WebP」随同一个端点下发（注入脚本 4s 轮询）
+            # 卡片预览源、「公共模式强制 WebP」与「是否出声」随同一个端点下发（注入脚本 4s 轮询）
             "CardPreviewMode": "mp4", "CardPreviewPublicWebp": True,
+            "CardPreviewSound": True,
         })
 
         public_on = self.client.get("/emby/Items/performer-123/Images/Primary")
@@ -112,11 +113,16 @@ class PublicModeTests(unittest.TestCase):
         self.assertEqual(config, {
             "Enabled": False, "ImageMask": False, "TestVideo": False,
             "CardPreviewMode": "mp4", "CardPreviewPublicWebp": False,
+            "CardPreviewSound": True,
         })
         # 预览源一键开关：切到 webp 立即体现在同一个端点上（公共模式关着时用它）
         self.settings.update({"CARD_PREVIEW_MODE": "webp"})
         config = self.client.get("/emby/PublicMode/Configuration", headers=self.auth).json()
         self.assertEqual(config["CardPreviewMode"], "webp")
+        # 出声开关同上：悬停/点按预览共用一个开关
+        self.settings.update({"CARD_PREVIEW_SOUND": False})
+        config = self.client.get("/emby/PublicMode/Configuration", headers=self.auth).json()
+        self.assertFalse(config["CardPreviewSound"])
 
 
 if __name__ == "__main__":

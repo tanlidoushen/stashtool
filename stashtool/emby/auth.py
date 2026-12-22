@@ -38,14 +38,8 @@ _STREAM_PATH_RE = re.compile(r"^/videos/[^/]+/stream(\.\w+)?$", re.IGNORECASE)
 _TRICKPLAY_PATH_RE = re.compile(r"^/videos/[^/]+/trickplay/", re.IGNORECASE)
 
 
-def client_token(request: Request) -> Optional[str]:
-    """客户端 token 的三个来源，照 sjp 的取法（顺序也一致）。
-
-    1. `X-Emby-Token` / `X-MediaBrowser-Token` 头；
-    2. `X-Emby-Authorization` / `Authorization` 里的 `Token="…"` 或 `Bearer …`
-       —— **Emby 网页端只用这个头**，不认前两个，漏了它网页端登录后所有请求都 401；
-    3. 查询串：`api_key` / `X-Emby-Token` / `AccessToken`（网页端偶尔把 token 放 query）。
-    """
+def header_token(request: Request) -> Optional[str]:
+    """只从请求头取 token（不认查询串）：管理 API 用它，避免 token 进日志/历史/Referer。"""
     for key in ("X-Emby-Token", "X-MediaBrowser-Token"):
         value = request.headers.get(key)
         if value:
@@ -57,6 +51,20 @@ def client_token(request: Request) -> Optional[str]:
         match = _TOKEN_RE.search(raw)
         if match:
             return match.group(1) or match.group(2)
+    return None
+
+
+def client_token(request: Request) -> Optional[str]:
+    """客户端 token 的三个来源，照 sjp 的取法（顺序也一致）。
+
+    1. `X-Emby-Token` / `X-MediaBrowser-Token` 头；
+    2. `X-Emby-Authorization` / `Authorization` 里的 `Token="…"` 或 `Bearer …`
+       —— **Emby 网页端只用这个头**，不认前两个，漏了它网页端登录后所有请求都 401；
+    3. 查询串：`api_key` / `X-Emby-Token` / `AccessToken`（网页端偶尔把 token 放 query）。
+    """
+    from_header = header_token(request)
+    if from_header:
+        return from_header
     params = request.query_params
     for key in ("api_key", "ApiKey", "apikey", "X-Emby-Token", "x-emby-token",
                 "X-MediaBrowser-Token", "AccessToken"):
@@ -94,15 +102,30 @@ def admin_auth_enabled(settings) -> bool:
     return bool(settings.get("ADMIN_AUTH_ENABLED"))
 
 
-def check_admin(request: Request, settings) -> None:
+_PROXY_HEADERS = ("x-forwarded-for", "x-real-ip", "forwarded", "via",
+                  "x-forwarded-host", "x-original-forwarded-for")
+
+
+def _direct_loopback(request: Request) -> bool:
+    """直连本机才免鉴权；经反向代理（带转发头）打进来的请求一律按普通请求校验。"""
+    if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+        return False
+    return not any(request.headers.get(key) for key in _PROXY_HEADERS)
+
+
+def check_admin(request: Request, settings, *, allow_query: bool = False) -> None:
     """admin API 复用 ACCESS_TOKEN；ADMIN_AUTH_ENABLED 关闭时直接放行。
 
-    本机（127.0.0.1 / ::1）永远放行，这是内网部署的常见形态。
+    - 只有**直连** 127.0.0.1 / ::1 才免检（反代会把公网请求变成 loopback）；
+    - 默认只认请求头里的 token；只有图片这类 `<img>` 请求（带不了自定义头）由调用方
+      显式传 `allow_query=True` 才接受 `?api_key=`。
     """
     if not admin_auth_enabled(settings):
         return
-    if request.client and request.client.host in {"127.0.0.1", "::1"}:
+    if _direct_loopback(request):
         return
-    given = client_token(request) or request.headers.get("X-Admin-Token") or ""
+    given = header_token(request) or request.headers.get("X-Admin-Token") or ""
+    if not given and allow_query:
+        given = request.query_params.get("api_key") or ""
     if not hmac.compare_digest(admin_token(settings), given):
         raise HTTPException(status_code=401, detail="admin token required")

@@ -21,6 +21,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .util.images import compose_library_card, generate_text_icon
+from . import entity_ids, media_cache
 from .. import library_filters, library_paths
 
 log = logging.getLogger("stashtool.emby.cards")
@@ -49,12 +50,11 @@ MENU_LABELS_EN = {
 }
 
 # 卡片背景缓存：库 id → (expires_at, bytes, content_type)，24h 换一张
-_CARD_CACHE: Dict[str, Tuple[float, bytes, str]] = {}
-_CARD_TTL = 24 * 60 * 60
+_CARD_CACHE = media_cache.card_cache  # (data, content_type)，TTL 24h 统一在 media_cache
 
 
 def _config_covers_dir(settings) -> str:
-    """上游 sjp（sjp）离线生成器产出的目录（容器里是只读挂载）。"""
+    """上游 sjp离线生成器产出的目录（容器里是只读挂载）。"""
     return os.path.join(str(settings.config_dir), "covers")
 
 
@@ -185,35 +185,9 @@ async def _tag_id(stash, name: str) -> Optional[str]:
     return None
 
 
-_LIB_ENTITY_QUERY = {
-    "tag": ("findTags", "tags", "tag_filter"),
-    "performer": ("findPerformers", "performers", "performer_filter"),
-    "studio": ("findStudios", "studios", "studio_filter"),
-    "movie": ("findMovies", "movies", "movie_filter"),
-    "gallery": ("findGalleries", "galleries", "gallery_filter"),
-}
-
-
-async def _resolve_library_entity(stash, kind: str, name: str) -> Optional[str]:
-    """自定义库筛选条件里的「名字 → id」（旧配置只存标签名时用）。"""
-    spec = _LIB_ENTITY_QUERY.get(kind)
-    label = str(name or "").strip()
-    if not spec or not label:
-        return None
-    finder, plural, arg = spec
-    data = await stash.query(
-        f"query($n: String!) {{ {finder}({arg}: {{name: {{value: $n, modifier: EQUALS}}}})"
-        f" {{ {plural} {{ id name }} }} }}", {"n": label})
-    rows = ((data or {}).get(finder) or {}).get(plural) or []
-    match = next((r for r in rows
-                  if str(r.get("name") or "").strip().casefold() == label.casefold()), None)
-    return str(match["id"]) if match and match.get("id") is not None else None
-
-
 def _filter_resolver(stash):
-    async def resolve(kind: str, name: str) -> Optional[str]:
-        return await _resolve_library_entity(stash, kind, name)
-    return resolve
+    """给 `library_filters.to_graphql` 的解析回调（同 router，共享缓存）。"""
+    return entity_ids.filter_resolver(stash)
 
 
 async def _scope_for(stash, settings, item_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -240,7 +214,7 @@ async def _scope_for(stash, settings, item_id: str) -> Tuple[Optional[Dict[str, 
 
 
 async def _pick_scene_ids(stash, scope: Optional[Dict[str, Any]], count: int) -> List[str]:
-    """随机取 N 个场景 id（素材来源与 上游 sjp 生成器一致：全库/标签范围内随机）。"""
+    """随机取 N 个场景 id（素材来源与上游 sjp 生成器一致：全库/标签范围内随机）。"""
     variables: Dict[str, Any] = {"filter": {"page": 1, "per_page": count, "sort": "random"}}
     if scope:
         variables["scene_filter"] = scope
@@ -340,17 +314,16 @@ async def artwork_for(request, item_id: str) -> Optional[Tuple[bytes, str]]:
     if pregen is not None:
         return pregen, "image/apng"
 
-    now = time.monotonic()
     hit = _CARD_CACHE.get(item_id)
-    if hit and hit[0] > now:
-        return hit[1], hit[2]
+    if hit is not None:
+        return hit[0], hit[1]
 
     # 没有预生成文件 → 现场生成同款动画封面（移植 sjp 离线生成器的参数）
     try:
         data = await generate_cover_for(request, item_id)
         if data:
             save_cover(settings, item_id, data)
-            _CARD_CACHE[item_id] = (now + _CARD_TTL, data, "image/apng")
+            _CARD_CACHE.put(item_id, (data, "image/apng"))
             return data, "image/apng"
     except Exception as exc:  # noqa: BLE001 —— 生成失败退回静态卡
         log.debug("library cover generate %s failed: %s", item_id, exc)
@@ -362,11 +335,11 @@ async def artwork_for(request, item_id: str) -> Optional[Tuple[bytes, str]]:
             shot = await _scene_screenshot(stash, str(scene.get("id")))
             if shot:
                 data, ct = compose_library_card(shot[0], label)
-                _CARD_CACHE[item_id] = (now + _CARD_TTL, data, ct)
+                _CARD_CACHE.put(item_id, (data, ct))
                 return data, ct
     except Exception as exc:
         log.debug("library card artwork %s failed: %s", item_id, exc)
 
     data, ct = generate_text_icon(label)
-    _CARD_CACHE[item_id] = (now + _CARD_TTL, data, ct)
+    _CARD_CACHE.put(item_id, (data, ct))
     return data, ct
