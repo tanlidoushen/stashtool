@@ -122,11 +122,20 @@ def test_asset_content_type_whitelist():
             cache = sdb_assets.AssetCache(rt)
             return asyncio.run(cache.get_entry(kind, "abc", ""))
 
-        assert entry_for("favicon", "text/html", b"<script>alert(1)</script>") is None
-        ok = entry_for("favicon", "image/x-icon", b"\x00\x00\x01\x00" + b"a" * 32)
-        assert ok is not None and ok[1] == "image/x-icon", ok
-        assert entry_for("flag", "text/html", b"<html>") is None
-        assert entry_for("flag", "image/svg+xml", b"<svg/>") is not None
+        from unittest.mock import patch
+
+        # 本用例只验 Content-Type 白名单：把 SSRF 的 DNS 校验桩掉，避免依赖真实
+        # 解析（无网/超时会变成「和被测逻辑无关的偶发失败」，之前在 Docker/发布
+        # gates 里偶发报 AssertionError(None) 就是这个原因）。
+        async def _allow(url):
+            return url
+
+        with patch.object(sdb_assets, "ensure_public_url", _allow):
+            assert entry_for("favicon", "text/html", b"<script>alert(1)</script>") is None
+            ok = entry_for("favicon", "image/x-icon", b"\x00\x00\x01\x00" + b"a" * 32)
+            assert ok is not None and ok[1] == "image/x-icon", ok
+            assert entry_for("flag", "text/html", b"<html>") is None
+            assert entry_for("flag", "image/svg+xml", b"<svg/>") is not None
 
 
 # ---------------------------------------------------------------- 下载路由

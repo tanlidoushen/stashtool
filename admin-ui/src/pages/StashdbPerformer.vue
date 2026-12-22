@@ -13,6 +13,8 @@ import '../stashdb/cards.css'
 import '../stashdb/filters.css'
 import { createListLoader, pageList, totalPages } from '../stashdb/detailList'
 import { detailMediaTools, mapApiError } from '../stashdb/uiUtils'
+import { hideBrokenImage, initialOf, loadErrorInfo, normalizeTab as normalizeDetailTab, sortDirHint, sortDirLabel, tabErrorInfo as sharedTabErrorInfo, text } from '../stashdb/detailPage'
+import { useDetailTabs } from '../stashdb/detailTabs'
 
 const route = useRoute()
 const router = useRouter()
@@ -67,22 +69,16 @@ const detail = ref(null)          // { siteUrl, performer }
 const config = ref(null)          // /stashdb/config（在库比对、播放地址、搜索链接）
 const loading = ref(false)
 const loadError = ref(null)       // { code, detail }
-const activeTab = ref(normalizeTab(route.query && route.query.tab))
+const { activeTab, selectTab, pushTab } = useDetailTabs({
+  route, router, routeName: ROUTE_NAME, entityId: () => performerId.value,
+  tabs: TABS, basePath: PERF_PATH, ensure: ensureTab,
+})
 const imageIndex = ref(0)
 const resolveMap = ref({})
 const favBusy = ref(false)
 const favError = ref('')
 
 const performer = computed(() => (detail.value && detail.value.performer) || null)
-
-function normalizeTab(value) {
-  const tab = String(value || '').trim()
-  return TABS.includes(tab) ? tab : 'scenes'
-}
-
-function text(value) {
-  return value === null || value === undefined ? '' : String(value)
-}
 
 // ---------------------------------------------------------------- 地址与图片
 
@@ -467,18 +463,13 @@ const pairStatus = computed(() => {
   return `共 ${pairState.count} 位搭档 · 第 ${pairState.page}/${pairTotalPages.value} 页`
 })
 
-function initialOf(name) {
-  const value = text(name).trim()
-  return value ? value.charAt(0).toUpperCase() : '?'
-}
-
 function partnerImage(item) {
   const list = (item && item.images) || []
   return list.length && list[0] && list[0].id ? imageSrc(list[0].id, 200) : ''
 }
 
-const pairDirLabel = computed(() => (pairForm.dir === 'DESC' ? '↓ 降序' : '↑ 升序'))
-const pairDirHint = computed(() => (pairForm.dir === 'DESC' ? '当前降序，点击切换为升序' : '当前升序，点击切换为降序'))
+const pairDirLabel = computed(() => sortDirLabel(pairForm.dir))
+const pairDirHint = computed(() => sortDirHint(pairForm.dir))
 
 // ---------------------------------------------------------------- 请求
 
@@ -563,7 +554,7 @@ async function loadDetail(options = {}) {
     loading.value = false
     return
   }
-  activeTab.value = normalizeTab(route.query && route.query.tab)
+  activeTab.value = normalizeDetailTab(route.query && route.query.tab, TABS)
   detail.value = null
   loading.value = true
   loadError.value = null
@@ -729,20 +720,6 @@ async function toggleFavorite() {
 
 // ---------------------------------------------------------------- 交互
 
-function selectTab(tab) {
-  if (!TABS.includes(tab) || tab === activeTab.value) return
-  activeTab.value = tab
-  pushTab(tab)
-  ensureTab(tab)
-}
-
-function pushTab(tab) {
-  const id = performerId.value
-  if (!id) return
-  const target = tab === 'scenes' ? `${PERF_PATH}${id}` : `${PERF_PATH}${id}?tab=${tab}`
-  router.push(target, { force: true })
-}
-
 function goScenePage(page) {
   const next = Math.min(Math.max(1, Number(page) || 1), sceneTotalPages.value)
   if (next === sceneState.page && sceneState.loaded) return
@@ -797,70 +774,18 @@ function openPerformer(id) {
   router.push(`${PERF_PATH}${id}`)
 }
 
-function onFaviconError(event) {
-  const node = event && event.target
-  if (node && node.style) node.style.visibility = 'hidden'
-}
+const onFaviconError = hideBrokenImage
 
 // ---------------------------------------------------------------- 错误文案
 
-const errorInfo = computed(() => {
-  const err = loadError.value
-  if (!err) return null
-  switch (err.code) {
-    case 'missing_id':
-      return { cls: 'bad', text: '地址里缺少演员 ID：请从「StashDB 浏览」的卡片进入。', action: 'back' }
-    case 'not_configured':
-      return { cls: 'warn', text: '还没有可用的 StashDB 连接：先在「StashDB 浏览」页的连接卡填站点与 API Key，再回到这里。', action: 'back' }
-    case 'not_authorized':
-      return { cls: 'warn', text: 'API Key 无效或已重置：在「StashDB 浏览」页的连接卡重新粘贴一把后再打开。', action: 'back' }
-    case 'unauthorized':
-      return { cls: 'bad', text: '管理 Token 无效（401）：在概览页填一次与 ACCESS_TOKEN 相同的值。', action: 'back' }
-    case 'bad_request':
-      return { cls: 'bad', text: `演员 ID 无效（应为 StashDB 的 UUID）：${err.detail || '请求被拒绝'}`, action: 'back' }
-    case 'not_found':
-      return { cls: 'warn', text: '上游找不到这个演员：可能已被删除，或 ID 有误。', action: 'back' }
-    case 'upstream_failed':
-      return { cls: 'bad', text: `StashDB 上游失败：${err.detail || '网络或代理不可用，稍后点「重试」。'}`, action: 'retry' }
-    default:
-      return { cls: 'bad', text: `加载失败：${err.detail || err.code}`, action: 'retry' }
-  }
-})
+const errorInfo = computed(() => loadErrorInfo(loadError.value, '演员'))
 
-function tabErrorInfo(err) {
-  if (!err) return null
-  if (err.code === 'not_configured') {
-    return { cls: 'warn', text: '还没有可用的 StashDB 连接：先去「StashDB 浏览」页连接。', link: true }
-  }
-  if (err.code === 'not_authorized') {
-    return { cls: 'warn', text: 'API Key 无效或已重置：去「StashDB 浏览」页的连接卡重新验证。', link: true }
-  }
-  if (err.code === 'unauthorized') {
-    return { cls: 'bad', text: '管理 Token 无效（401）：在概览页填一次与 ACCESS_TOKEN 相同的值。', link: false }
-  }
-  if (err.code === 'bad_request') {
-    return { cls: 'bad', text: `请求参数被拒绝：${err.detail || '未知原因'}`, link: false }
-  }
-  return { cls: 'bad', text: `StashDB 上游失败：${err.detail || '网络或代理不可用，稍后重试'}`, link: false }
-}
+const tabErrorInfo = (err) => sharedTabErrorInfo(err, { notFoundWarn: false })
 
 const sceneErrorInfo = computed(() => tabErrorInfo(sceneState.error))
 const pairErrorInfo = computed(() => tabErrorInfo(pairState.error))
 
 // ---------------------------------------------------------------- 路由同步
-
-// 浏览器前进/后退或手改地址：地址栏说了算（只同步标签，不重载详情）
-watch(
-  () => route.query,
-  (query) => {
-    if (route.name && route.name !== ROUTE_NAME) return
-    if (String((route.params && route.params.id) || '') !== performerId.value) return
-    const next = normalizeTab(query && query.tab)
-    if (next === activeTab.value) return
-    activeTab.value = next
-    ensureTab(next)
-  },
-)
 
 // 换演员：整页重读
 watch(performerId, () => {

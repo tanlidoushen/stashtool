@@ -9,13 +9,22 @@ import { api, token } from '../api'
 import { useRoute, useRouter } from '../router'
 import AppIcon from '../components/AppIcon.vue'
 import { createCardContext, formatDate as fmtDate, formatDuration, renderCardHTML } from '../stashdb/card'
+import { buildActiveChips } from '../stashdb/browseChips'
+import {
+  buildSessionKey,
+  pageButtons as buildPageButtons,
+  pageTotal as calcPageTotal,
+  pageTotalLabel as calcPageTotalLabel,
+  pagerCount as calcPagerCount,
+  pagerHasNext as calcPagerHasNext,
+  resolveJumpPage,
+} from '../stashdb/browsePaging'
 import { browseSession, clearBrowseSnapshot } from '../stashdb/browseSession'
 import '../stashdb/cards.css'
 import '../stashdb/filters.css'
 import {
   applyQuery, buildResolveMap, buildWindowBody, draft,
-  GENDER_RULE_FIELDS, GENDER_RULE_OPS,
-  formatDateValue, hasSeen, loadDraft, loadPersisted, markSeen, pageIds, pushSearchHistory,
+  hasSeen, loadDraft, loadPersisted, markSeen, pageIds, pushSearchHistory,
   quickComboIssue,
   removeGenderRule, removeScopeId, removeTag, requestReload, setAgeRange, setBreast,
   activeFilterGroup, clearTagGroup,
@@ -169,14 +178,14 @@ function applySeenClasses(start = 0) {
 // ---------------------------------------------------------------- 现场缓存（返回不丢进度）
 
 function sessionKey() {
-  return JSON.stringify([
-    toQueryString(),
-    state.pageMode,
-    state.perPage,
-    state.prefetch.enabled,
-    state.prefetch.count,
-    (state.quickTags || []).map((tag) => tag && tag.key).join(','),
-  ])
+  return buildSessionKey({
+    queryString: toQueryString(),
+    pageMode: state.pageMode,
+    perPage: state.perPage,
+    prefetchEnabled: state.prefetch.enabled,
+    prefetchCount: state.prefetch.count,
+    quickTagKeys: (state.quickTags || []).map((tag) => tag && tag.key),
+  })
 }
 
 function syncNavIds() {
@@ -243,9 +252,7 @@ function scheduleSnapshotSave() {
  * 后端 from 恒 0 时窗口缓存 key 只随 count 变，所以同 250 段内的几页能复用同一份缓存。
  */
 function pagerCount(pageNo) {
-  const need = Math.max(1, pageNo) * state.perPage
-  const cap = feedActive.value ? FEED_MAX : WINDOW_MAX
-  return Math.min(cap, Math.max(BATCH, Math.ceil(need / BATCH) * BATCH))
+  return calcPagerCount({ pageNo, perPage: state.perPage, feedActive: feedActive.value })
 }
 
 /**
@@ -740,49 +747,25 @@ const hasMore = computed(() => {
 // ---------------------------------------------------------------- 翻页模式
 const pagerMode = computed(() => state.pageMode === 'pager')
 /** 当前窗口能算出多少页（窗口外还有更多时后面会加「+」）。 */
-const pageTotal = computed(() => Math.max(1, Math.ceil(filteredTotal.value / Math.max(1, state.perPage))))
-const pageTotalLabel = computed(() => (
-  (state.result && Number(state.result.truncated)) ? `${pageTotal.value}+` : String(pageTotal.value)
-))
+const pageTotal = computed(() => calcPageTotal(filteredTotal.value, state.perPage))
+const pageTotalLabel = computed(() => calcPageTotalLabel(pageTotal.value, state.result))
 /** 下一页还有没有：本窗口内还有剩，或者窗口还能再扩一档（扩到上限就到底）。 */
-const pagerHasNext = computed(() => {
-  if (!state.result) return false
-  const per = Math.max(1, state.perPage)
-  if (state.page * per < filteredTotal.value) return true
-  if (!Number(state.result.truncated)) return false
-  // 窗口没抓满 = 上游只给这么多（实测「热门」最多就给 250 条），扩窗也变不出新数据
-  const fetched = Number(state.result.fetched || 0)
-  const count = Number(state.result.count || 0)
-  if (count && fetched + 1 < count) return false
-  // 发现流窗口上限 1000、普通 5 万：已经顶到上限且窗口内也用完了，就没有下一页了
-  return pagerCount(state.page + 1) > pagerCount(state.page)
-})
+const pagerHasNext = computed(() => calcPagerHasNext({
+  result: state.result,
+  page: state.page,
+  perPage: state.perPage,
+  filteredTotal: filteredTotal.value,
+  countForPage: pagerCount,
+}))
 
 /** 页码按钮（照 Go 反代的 window：1 … cur-1 cur cur+1 … last；总页数 ≤7 时全列）。 */
-const pageButtons = computed(() => {
-  const total = Math.max(1, pageTotal.value)
-  const cur = Math.min(Math.max(1, state.page), total)
-  if (total <= 7) return Array.from({ length: total }, (_, i) => ({ type: 'page', n: i + 1 }))
-  const out = [{ type: 'page', n: 1 }]
-  if (cur > 3) out.push({ type: 'gap' })
-  const start = Math.max(2, cur - 1)
-  const end = Math.min(total - 1, cur + 1)
-  for (let n = start; n <= end; n += 1) out.push({ type: 'page', n })
-  if (cur < total - 2) out.push({ type: 'gap' })
-  out.push({ type: 'page', n: total })
-  return out
-})
+const pageButtons = computed(() => buildPageButtons(state.page, pageTotal.value))
 
 const jumpPage = ref('')
 watch(() => state.page, (n) => { jumpPage.value = String(n) }, { immediate: true })
 
 function gotoPageFromJump() {
-  const raw = Number(jumpPage.value)
-  if (!Number.isFinite(raw) || raw < 1) {
-    jumpPage.value = String(state.page)
-    return
-  }
-  const target = Math.min(Math.floor(raw), Math.max(1, pageTotal.value))
+  const target = resolveJumpPage(jumpPage.value, state.page, pageTotal.value)
   jumpPage.value = String(target)
   if (target === state.page) return
   gotoPage(target)
@@ -828,80 +811,31 @@ const sceneById = computed(() => {
 
 // ---- 生效条件 chip（除标签/关系外，演员/工作室/条件/日期/年龄/本地库都露出来） ----
 
-const GENDER_FIELD_LABEL = Object.fromEntries(GENDER_RULE_FIELDS.map((item) => [item.value, item.label]))
-const GENDER_OP_LABEL = Object.fromEntries(GENDER_RULE_OPS.map((item) => [item.value, item.label]))
-
 function dropChip(fn) {
   fn()
   loadDraft()      // 面板里的草稿跟着已应用状态走，不留「幽灵条件」
 }
 
-const activeChips = computed(() => {
-  const out = []
-  const view = state.view
-  for (const p of state.scope.performers || []) {
-    if (!p || !p.id) continue
-    out.push({
-      key: `pf-${p.id}`, kind: '演员', name: p.name || p.id.slice(0, 8), title: p.id,
-      remove: () => dropChip(() => removeScopeId('performers', p.id)),
-    })
+/** chip 的移除动作描述（browseChips.buildActiveChips）→ store setter。 */
+function applyChipAction(action) {
+  switch (action && action.type) {
+    case 'remove-scope': removeScopeId(action.scope, action.id); break
+    case 'remove-rule': removeGenderRule(action.index); break
+    case 'set-breast': setBreast(action.value); break
+    case 'clear-age': setAgeRange(0, 0); break
+    case 'clear-hideyoung': setHideYoungFemaleAge(0); break
+    case 'clear-noage': setNoAgeFemale('none'); break
+    case 'clear-release': setReleaseRange(0, 0); break
+    case 'clear-local': setLocalFilter('none'); break
+    default: break
   }
-  for (const s of state.scope.studios || []) {
-    if (!s || !s.id) continue
-    out.push({
-      key: `st-${s.id}`, kind: '工作室', name: s.name || s.id.slice(0, 8), title: s.id,
-      remove: () => dropChip(() => removeScopeId('studios', s.id)),
-    })
-  }
-  ;(view.genderRules || []).forEach((rule, index) => {
-    const label = `${GENDER_FIELD_LABEL[rule.gender] || rule.gender}${GENDER_OP_LABEL[rule.op] || rule.op}${rule.value}`
-    out.push({
-      key: `gr-${index}`, kind: '演员条件', name: label, title: `演员条件：${label}（点 ✕ 删除这一条）`,
-      remove: () => dropChip(() => removeGenderRule(index)),
-    })
-  })
-  if (view.breast && view.breast !== 'none') {
-    out.push({
-      key: 'breast', kind: '胸型', name: view.breast === 'natural' ? '天然' : '假体',
-      remove: () => dropChip(() => setBreast('none')),
-    })
-  }
-  if (view.femaleAgeMin || view.femaleAgeMax) {
-    const from = view.femaleAgeMin || '不限'
-    const to = view.femaleAgeMax || '不限'
-    out.push({
-      key: 'age', kind: '女演员年龄', name: `${from}–${to} 岁`,
-      remove: () => dropChip(() => setAgeRange(0, 0)),
-    })
-  }
-  if (view.hideYoungFemaleAge) {
-    out.push({
-      key: 'hideyoung', kind: '隐藏', name: `最年轻 ≤${view.hideYoungFemaleAge} 岁`,
-      remove: () => dropChip(() => setHideYoungFemaleAge(0)),
-    })
-  }
-  if (view.noAgeFemale && view.noAgeFemale !== 'none') {
-    out.push({
-      key: 'noage', kind: '无年龄', name: view.noAgeFemale === 'hide' ? '隐藏' : '只看',
-      remove: () => dropChip(() => setNoAgeFemale('none')),
-    })
-  }
-  if (view.releaseFrom || view.releaseTo) {
-    const from = view.releaseFrom ? formatDateValue(view.releaseFrom) : '不限'
-    const to = view.releaseTo ? formatDateValue(view.releaseTo) : '不限'
-    out.push({
-      key: 'release', kind: '发行日期', name: `${from} – ${to}`,
-      remove: () => dropChip(() => setReleaseRange(0, 0)),
-    })
-  }
-  if (view.localFilter && view.localFilter !== 'none') {
-    out.push({
-      key: 'local', kind: '本地库', name: view.localFilter === 'hide' ? '隐藏已在库' : '只看已在库',
-      remove: () => dropChip(() => setLocalFilter('none')),
-    })
-  }
-  return out
-})
+}
+
+const activeChips = computed(() => buildActiveChips({ scope: state.scope, view: state.view })
+  .map((chip) => ({
+    ...chip,
+    remove: () => dropChip(() => applyChipAction(chip.action)),
+  })))
 
 const hasActiveBar = computed(() => (
   state.scope.tags.length > 0 || !!String(state.scope.tagGroup || '').trim()

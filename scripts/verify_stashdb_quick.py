@@ -399,6 +399,22 @@ def test_strip_and_ids() -> None:
         check("查询：非法 tag id 被拒", False, "没有抛错")
 
 
+def test_qt_codec_boundary() -> None:
+    """候选 1：字节级 JSON 编解码收口到 qt_codec（可独立 import，不带 QuickTagStore）。"""
+    from stashtool.stashdb import qt_codec
+    eq("codec：剥 tags 字段", qt_codec.strip_json_field(b'{"id":"a","tags":[]}', "tags"),
+       b'{"id":"a"}')
+    eq("codec：uuid 往返", qt_codec.uuid_text(qt_codec.uuid_bytes(scene_id(8))), scene_id(8))
+    eq("codec：时间戳", qt_codec.parse_ts("2024-06-06T00:00:00Z"), 1717632000)
+    check("codec：导出 QtEntry/QtSnapshot/build_qt_entry",
+          all(hasattr(qt_codec, name) for name in ("QtEntry", "QtSnapshot", "build_qt_entry")))
+    check("codec：不含 store/runtime", "QuickTagStore" not in dir(qt_codec))
+    check("quicktags：重导出同一实现",
+          strip_json_field is qt_codec.strip_json_field
+          and uuid_bytes is qt_codec.uuid_bytes
+          and parse_ts is qt_codec.parse_ts)
+
+
 def test_group_query() -> None:
     q_or = build_quick_scene_query([TAG_2, TAG_3], "OR")
     check("组查询：OR → INCLUDES", "modifier: INCLUDES }" in q_or and "INCLUDES_ALL" not in q_or)
@@ -1051,6 +1067,7 @@ async def test_group_sync() -> None:
 
 async def main_async() -> None:
     test_strip_and_ids()
+    test_qt_codec_boundary()
     test_group_query()
     await test_group_sync()
     env = await test_full_sync()

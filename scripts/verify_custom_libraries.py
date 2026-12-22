@@ -442,6 +442,244 @@ class TagGroupMergeTests(unittest.TestCase):
             self.assertEqual(settings.get("LIBRARY_ORDER"), ["clib-1", "clib-x"])
 
 
+class PipelineMixinsTests(unittest.TestCase):
+    """manager 阶段拆分：下载/复制/归档阶段分别来自 *_pipeline module，manager 只留调度。"""
+
+    def test_manager_stage_mixins(self):
+        from stashtool.downloads import archive_pipeline, copy_pipeline, download_pipeline
+        from stashtool.downloads.manager import DownloadManager
+
+        self.assertIn(download_pipeline.DownloadPipelineMixin, DownloadManager.__mro__)
+        self.assertIn(copy_pipeline.CopyPipelineMixin, DownloadManager.__mro__)
+        self.assertIn(archive_pipeline.ArchivePipelineMixin, DownloadManager.__mro__)
+        self.assertEqual(DownloadManager._poll_download.__module__,
+                         "stashtool.downloads.download_pipeline")
+        self.assertEqual(DownloadManager._start_copy.__module__,
+                         "stashtool.downloads.copy_pipeline")
+        self.assertEqual(DownloadManager._poll_archive_dir.__module__,
+                         "stashtool.downloads.archive_pipeline")
+        # 调度/生命周期仍留在 manager 本体
+        self.assertEqual(DownloadManager.step.__module__, "stashtool.downloads.manager")
+        self.assertEqual(DownloadManager.submit.__module__, "stashtool.downloads.manager")
+
+
+class ArchiveOpsTests(unittest.TestCase):
+    """downloads/archive_ops：归档清单/目录枚举/扫描提交/状态查询/cron 可独立测。"""
+
+    def test_archive_ops(self):
+        import asyncio
+        import json
+        import tempfile
+        from stashtool.downloads import archive_ops
+        from stashtool.settings import Settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(tmp)
+            settings.update({"VIDEO_EXTS": ["mp4", "mkv"]})
+
+            class FakeCD2:
+                def sub_files(self, path):
+                    return [
+                        {"name": "a.mp4", "path": "/dir/a.mp4", "size": 10, "isDirectory": False},
+                        {"name": "sub", "path": "/dir/sub", "size": 0, "isDirectory": True},
+                        {"name": "note.txt", "path": "/dir/note.txt", "size": 3, "isDirectory": False},
+                    ]
+
+                def find_child(self, folder, name):
+                    if name == "x":
+                        return None
+                    return {"name": name, "isDirectory": True, "path": f"{folder}/{name}"}
+
+            items = archive_ops.archive_dir_items(FakeCD2(), "/dir", settings)
+            self.assertEqual([i["name"] for i in items], ["a.mp4", "sub", "note.txt"])
+            self.assertEqual(items[0]["video"], True)
+            self.assertEqual(items[1]["video"], False)
+            self.assertEqual(items[0]["local"], "/dir/a.mp4")
+
+            task = {"archive_items": json.dumps([{"name": "a.mp4"}, {"bad": 1}, "x"]),
+                    "tree": json.dumps([{"path": "a"}, {"path": "b"}]), "name": "n"}
+            self.assertEqual(len(archive_ops.archive_items(task)), 1)
+            self.assertTrue(asyncio.run(archive_ops.archive_is_dir(FakeCD2(), task, "/dir")))
+            self.assertFalse(asyncio.run(archive_ops.archive_is_dir(FakeCD2(), {}, "/dir/x")))
+
+            class FakeStash:
+                def __init__(self):
+                    self.calls = []
+
+                async def query(self, gql, variables):
+                    self.calls.append((gql, variables))
+                    if "metadataScan" in gql:
+                        return {"metadataScan": "42"}
+                    if "jobQueue" in gql:
+                        return {"jobQueue": [{"id": "42", "status": "FINISHED"}]}
+                    return {"findJob": {"status": "READY"}}
+
+            stash = FakeStash()
+            job = asyncio.run(archive_ops.submit_basic_scan(stash, ["/a", "/b"]))
+            self.assertEqual(job, "42")
+            self.assertEqual(stash.calls[0][1]["input"]["paths"], ["/a", "/b"])
+            self.assertFalse(stash.calls[0][1]["input"]["rescan"])
+            self.assertEqual(asyncio.run(archive_ops.job_status(stash, "42")), "FINISHED")
+            self.assertEqual(asyncio.run(archive_ops.job_status(stash, "99")), "READY")
+
+            self.assertEqual(archive_ops.next_cron("", 1000), 1000 + 8 * 3600)
+            self.assertGreater(archive_ops.next_cron("0 */8 * * *", 1000), 1000)
+
+
+class AccountRoutesSeamTests(unittest.TestCase):
+    """account_routes module boundary：系统/用户/视图路由与库磁贴 helpers 独立成 module。"""
+
+    def test_account_routes_boundary(self):
+        from stashtool.emby import account_routes as ar
+        from stashtool.emby import router as router_mod
+        from stashtool.settings import Settings as RealSettings
+
+        self.assertTrue(router_mod.libraries is ar.libraries)
+        self.assertTrue(router_mod._resolve_library_id is ar._resolve_library_id)
+        paths = {getattr(r, "path", "") for r in ar.router.routes}
+        for want in ("/System/Info/Public", "/Users/Public", "/Users/{user_id}/Views",
+                     "/Library/VirtualFolders", "/Users/{user_id}/Items/Root"):
+            self.assertIn(want, paths)
+        # 库磁贴 + 公共模式藏库
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            st = RealSettings(tmp)
+            st.update({"LIBRARY_ORDER": ["stash-scenes", "clib-1"],
+                       "CUSTOM_LIBRARIES": [{"id": "clib-1", "name": "演员库",
+                                             "mode": "performers"}],
+                       "PUBLIC_MODE": True, "PUBLIC_HIDE_LIBRARIES": ["stash-scenes"]})
+            ids = [lib["id"] for lib in ar.libraries(st, None)]
+            self.assertEqual(ids, ["clib-1"])
+            self.assertEqual(ar.libraries(st, None, include_hidden=True)[0]["id"], "stash-scenes")
+
+
+class LandingModuleTests(unittest.TestCase):
+    """downloads/landing：CD2 落点核对/目录遍历从 manager 收口后可独立测。"""
+
+    def test_landing_helpers(self):
+        import json
+        from stashtool.downloads import landing
+        from stashtool.downloads import manager as mgr_mod
+
+        class FakeCD2:
+            def __init__(self):
+                self.files = {
+                    "/base": [
+                        {"name": "a.mp4", "path": "/base/a.mp4", "size": 10, "isDirectory": False},
+                        {"name": "d", "path": "/base/d", "isDirectory": True, "size": 0},
+                        {"name": "loose (1).mp4", "path": "/base/loose (1).mp4", "size": 7, "isDirectory": False},
+                    ],
+                    "/base/d": [
+                        {"name": "b.mp4", "path": "/base/d/b.mp4", "size": 5, "isDirectory": False},
+                    ],
+                }
+                self.ensured = []
+
+            def sub_files(self, folder):
+                return self.files.get(folder, [])
+
+            def find_child(self, folder, name):
+                for row in self.sub_files(folder):
+                    if row["name"] == name:
+                        return dict(row)
+                return None
+
+            def ensure_folder(self, path):
+                self.ensured.append(path)
+
+        client = FakeCD2()
+        self.assertEqual(landing.tree_size(client, "/base"), 22)
+        hit = landing.landed_any(client, "/base", "a.mp4", 10)
+        self.assertEqual(hit["size"], 10)
+        self.assertIsNone(landing.landed_any(client, "/base", "a.mp4", 11))
+        loose = landing.landed_loose(client, "/base", "loose", 7)
+        self.assertEqual(loose["name"], "loose (1).mp4")
+        self.assertTrue(landing.child_has_size(client, "/base", "d/b.mp4", 5))
+        self.assertFalse(landing.child_has_size(client, "/base", "d/b.mp4", 6))
+
+        task = {"folder_115": "/base", "name": "d",
+                "tree": json.dumps([{"path": "b.mp4", "size": 5}]),
+                "size": 5, "magnet": ""}
+        got = landing.landed_115(client, task, "/fallback")
+        self.assertEqual(got["name"], "d")
+        self.assertEqual(got["path"], "/base/d")
+
+        off_client = type("Off", (), {
+            "offline_account": lambda self, folder: {"cloudName": "c", "cloudAccountId": "1"},
+            "list_offline": lambda self, cloud, acct, page=1: {"files": [
+                {"infoHash": "abc", "name": "x"}], "pageCount": 1},
+        })()
+        found = landing.find_offline(off_client, {
+            "cd2_account": "{}", "folder_115": "/base", "info_hash": "ABC", "name": "x"})
+        self.assertEqual(found["name"], "x")
+        landing.ensure_folder(client, "/new")
+        self.assertEqual(client.ensured, ["/new"])
+        self.assertTrue(mgr_mod._same_name is landing.same_name)
+
+
+class FolderViewSeamTests(unittest.TestCase):
+    """folder_view module boundary：磁贴库列表/目录卡片可离线调用，router 重导出同一实现。"""
+
+    def test_folder_view_boundary(self):
+        import asyncio
+        from types import SimpleNamespace
+        from stashtool.emby import folder_view
+        from stashtool.emby import router as router_mod
+
+        settings = {"CUSTOM_LIBRARIES": [
+            {"id": "clib-1", "name": "演员合集库", "mode": "performers",
+             "tags": ["甲"]},
+        ], "SERVER_ID": "srv"}
+
+        class FakeSettings(dict):
+            def get(self, key, default=None):
+                return dict.get(self, key, default)
+
+        class FakeStash:
+            async def query(self, *_a, **_kw):
+                raise AssertionError("不应回源")
+
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(
+                settings=FakeSettings(settings), stash=FakeStash())),
+            query_params={},
+        )
+        self.assertTrue(router_mod._folders is folder_view._folders)
+        self.assertTrue(router_mod._CONTAINER_LIBS is folder_view._CONTAINER_LIBS)
+        cont = asyncio.run(folder_view._custom_container(request, "clib-1"))
+        self.assertEqual(cont["id"], "clib-1")
+        self.assertIsNone(asyncio.run(folder_view._custom_container(request, "stash-scenes")))
+
+        card = folder_view._folder_item(FakeSettings(settings), "stash-scenes", "/a/b", "9")
+        self.assertEqual(card["Type"], "Folder")
+        self.assertTrue(card["IsFolder"])
+        self.assertEqual(card["Name"], "b")
+        self.assertEqual(card["PrimaryImageItemId"], "scene-9")
+        self.assertEqual(card["PrimaryImageTag"], "img")
+
+        empty = asyncio.run(folder_view._folders(request, "stash-unknown", 20, 0, ""))
+        self.assertEqual(empty, {"Items": [], "TotalRecordCount": 0, "StartIndex": 0})
+
+    def test_scenes_by_ids_uses_router_scene_fields(self):
+        import asyncio
+        from stashtool.emby import folder_view
+        from stashtool.emby import router as router_mod
+
+        seen = {}
+
+        class FakeStash:
+            async def query(self, query, variables=None):
+                seen["query"] = query
+                seen["variables"] = variables
+                return {"findScenes": {"scenes": [{"id": "a"}, {"id": "b"}]}}
+
+        self.assertEqual(asyncio.run(folder_view._scenes_by_ids(FakeStash(), [])), {})
+        out = asyncio.run(folder_view._scenes_by_ids(FakeStash(), ["a", "b"]))
+        self.assertEqual(set(out), {"a", "b"})
+        self.assertIn(router_mod.SCENE_FIELDS, seen["query"])
+        self.assertEqual(seen["variables"], {"ids": ["a", "b"]})
+
+
 class BackendSeamTests(unittest.TestCase):
     """downloads/backends：CD2 客户端换配置重建/关闭；Manager 可注入 backend 替身。"""
 

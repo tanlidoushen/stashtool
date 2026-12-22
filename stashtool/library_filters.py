@@ -668,3 +668,10 @@ def create_library(spec: Dict[str, Any], existing=()) -> Dict[str, Any]:
     if source:
         entry["source"] = source
     return entry
+
+def find_library(settings, lib_id: str) -> Optional[Dict[str, Any]]:
+    """按 id 在 settings.CUSTOM_LIBRARIES 里找自定义库配置（没有返回 None）。"""
+    for lib in (settings.get("CUSTOM_LIBRARIES") if hasattr(settings, "get") else None) or []:
+        if isinstance(lib, dict) and lib.get("id") == lib_id:
+            return lib
+    return None

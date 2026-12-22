@@ -26,8 +26,13 @@
   `emby/media_source.py`（MediaSource 形状与公共测试片替换）。
 - 前端：`stashdb/detailList.js`（详情页列表状态机/分页）、`stashdb/filterPresets.js`（零依赖存储）+
   `stashdb/presetStore.js`（reactive 外壳）+ `stashdb/filterContract.js`（筛选契约）、
-  `stashdb/uiUtils.js`（query/深链/鉴权图片地址/错误映射）。
+  `stashdb/uiUtils.js`（query/深链/鉴权图片地址/错误映射）；浏览页纯逻辑：
+  `stashdb/browseModel.js`（取值域/日期/值归一）、`stashdb/browseDraft.js`（草稿差异/应用计划）、
+  `stashdb/browseRequest.js`（窗口请求体/快捷标签组合）、`stashdb/browseQuery.js`（地址栏 query/在库映射）、
+  `stashdb/browseChips.js`（生效条件 chip 描述）、`stashdb/browsePaging.js`（页码/窗口/现场 key）。
 - 下载/刮削：`downloads/backends.py`（CD2/PikPak 客户端生命周期，Manager 可注入替身）；
+  `downloads/pipeline.py`（状态→阶段分派表 `STAGES`/`StageAdapter`、阶段判定路由纯函数、
+  共享异常/常量单一定义）；
   `scrape/dedupe.py` 的 `DuplicateScanner`（report / ignore / stats_for / find_group / refresh_after_delete）
   是 API 层唯一入口。
 - 门禁：`scripts/verify_harness.py`（共享 FakeSettings / FakeStash / run）；新门禁脚本优先复用。
@@ -36,6 +41,8 @@
 
 | 文档 | 内容 | 状态 |
 |---|---|---|
+| `GLOSSARY.md` | 领域术语表（每个概念只留一个叫法，含 _Avoid_ 禁用词） | 有效 |
+| `docs/adr/*.md` | 架构决策记录（为何这样收口；改决策时写新 ADR） | 有效 |
 | `00-设计总览.md` | 项目目标、架构、配置模型、协议面切割 | 有效（历史背景多，模块清单以本页为准） |
 | `10-功能清单与UI映射.md` | 功能编号 A/B 与页面、配置键对应表 | 有效，新功能同步登记 |
 | `20-重构路线.md` | sjp → stashtool 迁移路线 | 历史记录 |
@@ -43,13 +50,11 @@
 | `40-核心与前端契约.md` | 前端/后端契约（路由 + 覆盖门禁） | 有效 |
 | `50-管理前端UI重设计.md` | UI 规范（令牌分三层、组件约定） | 有效 |
 | `60-直链加速.md` | 直链加速（Alist/CD2 302）设计与试算 | 有效 |
+| `60-网页端资源.md` | 网页端资源抓取与清单（仅发布仓库） | 有效 |
 | `70-自定义媒体库-SavedFilters.md` | 自定义库 + Stash 筛选器映射 | 有效 |
-| `80-发布流水线.md` | 公开仓库剥离/脱敏口径 | 有效（本仓库自用为主，发布按需） |
 | `90-StashDB本地化.md` | StashDB 浏览、窗口、演员/工作室/TPDB 页 | 权威设计 |
 | `91-StashDB语料与抓取.md` | 快捷标签语料同步/对账/窗口 | 权威设计 |
 | `92` | **空号**（编号跳过，未使用） | — |
-| `93-PornoLab原生搜索.md` | PornoLab 登录/搜索/匹配/下载按钮 | 权威设计 |
-| `94-PornoLab结果详情.md` | 详情页图片代理 + 种子文件树 | 权威设计 |
 | `95-下载管理.md` | 下载状态机、115/PikPak/CD2 链路 | 权威设计 |
 | `96-文件刮削.md` | 刮削管线、附加活、通知、重复文件 | 权威设计 |
 | `97-开发与验证流程.md` | **日常开发/提交/验证纪律（先读）** | 有效 |

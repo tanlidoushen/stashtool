@@ -12,6 +12,8 @@ import StashdbPerformerFilter from '../stashdb/StashdbPerformerFilter.vue'
 import '../stashdb/cards.css'
 import { createListLoader, pageList, totalPages } from '../stashdb/detailList'
 import { detailMediaTools, mapApiError } from '../stashdb/uiUtils'
+import { hideBrokenImage, initialOf, loadErrorInfo, normalizeTab as normalizeDetailTab, sortDirHint, sortDirLabel, tabErrorInfo as sharedTabErrorInfo, text } from '../stashdb/detailPage'
+import { useDetailTabs } from '../stashdb/detailTabs'
 
 const route = useRoute()
 const router = useRouter()
@@ -61,16 +63,9 @@ const detail = ref(null)          // { siteUrl, studio }
 const config = ref(null)          // /stashdb/config（在库比对、播放地址、搜索链接）
 const loading = ref(false)
 const loadError = ref(null)       // { code, detail }
-const activeTab = ref(normalizeTab(route.query && route.query.tab))
 
 const studio = computed(() => (detail.value && detail.value.studio) || null)
 const hasSubs = computed(() => (Number(studio.value && studio.value.subStudioCount) || 0) > 0)
-
-function normalizeTab(value) {
-  const raw = String(value || '').trim()
-  const tab = TAB_ALIASES[raw] || raw
-  return TABS.includes(tab) ? tab : 'scenes'
-}
 
 /** 子工作室相关的标签只在有子店时存在；地址里写了也回落到场景。 */
 function availableTab(tab) {
@@ -83,9 +78,11 @@ const tabs = computed(() => TABS.filter((tab) => (
   (tab === 'self' || tab === 'substudios') ? hasSubs.value : true
 )))
 
-function text(value) {
-  return value === null || value === undefined ? '' : String(value)
-}
+const { activeTab, selectTab, pushTab } = useDetailTabs({
+  route, router, routeName: ROUTE_NAME, entityId: () => studioId.value,
+  tabs: TABS, aliases: TAB_ALIASES, basePath: STUDIO_PATH,
+  normalize: availableTab, allowedTabs: () => tabs.value, ensure: ensureTab,
+})
 
 // ---------------------------------------------------------------- 地址与图片
 
@@ -266,8 +263,8 @@ const perfStatus = computed(() => {
   return `共 ${perfState.count} 位演员 · 第 ${perfState.page}/${perfTotalPages.value} 页`
 })
 
-const perfDirLabel = computed(() => (perfForm.dir === 'DESC' ? '↓ 降序' : '↑ 升序'))
-const perfDirHint = computed(() => (perfForm.dir === 'DESC' ? '当前降序，点击切换为升序' : '当前升序，点击切换为降序'))
+const perfDirLabel = computed(() => sortDirLabel(perfForm.dir))
+const perfDirHint = computed(() => sortDirHint(perfForm.dir))
 
 const perfFiltered = computed(() => !!(perfForm.q.trim() || perfForm.gender || perfForm.sort !== 'scene_count' || perfForm.dir !== 'DESC'))
 
@@ -283,11 +280,6 @@ const perfEmptyText = computed(() => (
     ? '没有符合条件的演员。'
     : '上游暂无该工作室的演员。'
 ))
-
-function initialOf(name) {
-  const value = text(name).trim()
-  return value ? value.charAt(0).toUpperCase() : '?'
-}
 
 function performerAvatar(item) {
   const list = (item && item.images) || []
@@ -386,7 +378,7 @@ async function loadDetail(options = {}) {
       return
     }
     detail.value = res
-    const wanted = normalizeTab(route.query && route.query.tab)
+    const wanted = normalizeDetailTab(route.query && route.query.tab, TABS, { aliases: TAB_ALIASES })
     activeTab.value = availableTab(wanted)
     if (wanted !== activeTab.value) {
       pushTab(activeTab.value)     // 地址里的标签在当前工作室不存在：把地址栏拉回场景
@@ -548,20 +540,6 @@ function ensureTab(tab) {
 
 // ---------------------------------------------------------------- 交互
 
-function selectTab(tab) {
-  if (!tabs.value.includes(tab) || tab === activeTab.value) return
-  activeTab.value = tab
-  pushTab(tab)
-  ensureTab(tab)
-}
-
-function pushTab(tab) {
-  const id = studioId.value
-  if (!id) return
-  const target = tab === 'scenes' ? `${STUDIO_PATH}${id}` : `${STUDIO_PATH}${id}?tab=${tab}`
-  router.push(target, { force: true })
-}
-
 function goScenePage(page) {
   const state = sceneState.value
   const next = Math.min(Math.max(1, Number(page) || 1), sceneTotalPages.value)
@@ -652,74 +630,19 @@ function openPerformer(id) {
   router.push(`${PERF_PATH}${id}`)
 }
 
-function onFaviconError(event) {
-  const node = event && event.target
-  if (node && node.style) node.style.visibility = 'hidden'
-}
+const onFaviconError = hideBrokenImage
 
 // ---------------------------------------------------------------- 错误文案
 
-const errorInfo = computed(() => {
-  const err = loadError.value
-  if (!err) return null
-  switch (err.code) {
-    case 'missing_id':
-      return { cls: 'bad', text: '地址里缺少工作室 ID：请从「StashDB 浏览」的卡片进入。', action: 'back' }
-    case 'not_configured':
-      return { cls: 'warn', text: '还没有可用的 StashDB 连接：先在「StashDB 浏览」页的连接卡填站点与 API Key，再回到这里。', action: 'back' }
-    case 'not_authorized':
-      return { cls: 'warn', text: 'API Key 无效或已重置：在「StashDB 浏览」页的连接卡重新粘贴一把后再打开。', action: 'back' }
-    case 'unauthorized':
-      return { cls: 'bad', text: '管理 Token 无效（401）：在概览页填一次与 ACCESS_TOKEN 相同的值。', action: 'back' }
-    case 'bad_request':
-      return { cls: 'bad', text: `工作室 ID 无效（应为 StashDB 的 UUID）：${err.detail || '请求被拒绝'}`, action: 'back' }
-    case 'not_found':
-      return { cls: 'warn', text: '上游找不到这个工作室：可能已被删除，或 ID 有误。', action: 'back' }
-    case 'upstream_failed':
-      return { cls: 'bad', text: `StashDB 上游失败：${err.detail || '网络或代理不可用，稍后点「重试」。'}`, action: 'retry' }
-    default:
-      return { cls: 'bad', text: `加载失败：${err.detail || err.code}`, action: 'retry' }
-  }
-})
+const errorInfo = computed(() => loadErrorInfo(loadError.value, '工作室'))
 
-function tabErrorInfo(err) {
-  if (!err) return null
-  if (err.code === 'not_configured') {
-    return { cls: 'warn', text: '还没有可用的 StashDB 连接：先去「StashDB 浏览」页连接。', link: true }
-  }
-  if (err.code === 'not_authorized') {
-    return { cls: 'warn', text: 'API Key 无效或已重置：去「StashDB 浏览」页的连接卡重新验证。', link: true }
-  }
-  if (err.code === 'unauthorized') {
-    return { cls: 'bad', text: '管理 Token 无效（401）：在概览页填一次与 ACCESS_TOKEN 相同的值。', link: false }
-  }
-  if (err.code === 'bad_request') {
-    return { cls: 'bad', text: `请求参数被拒绝：${err.detail || '未知原因'}`, link: false }
-  }
-  if (err.code === 'not_found') {
-    return { cls: 'warn', text: '上游找不到这个工作室：可能已被删除，或 ID 有误。', link: false }
-  }
-  return { cls: 'bad', text: `StashDB 上游失败：${err.detail || '网络或代理不可用，稍后重试'}`, link: false }
-}
+const tabErrorInfo = (err) => sharedTabErrorInfo(err, { notFoundWarn: true })
 
 const sceneErrorInfo = computed(() => tabErrorInfo(sceneState.value.error))
 const perfErrorInfo = computed(() => tabErrorInfo(perfState.error))
 const subErrorInfo = computed(() => tabErrorInfo(subState.error))
 
 // ---------------------------------------------------------------- 路由同步
-
-// 浏览器前进/后退或手改地址：地址栏说了算（只同步标签，不重载详情）
-watch(
-  () => route.query,
-  (query) => {
-    if (route.name && route.name !== ROUTE_NAME) return
-    if (String((route.params && route.params.id) || '') !== studioId.value) return
-    const next = availableTab(normalizeTab(query && query.tab))
-    if (next === activeTab.value) return
-    activeTab.value = next
-    ensureTab(next)
-  },
-)
 
 // 换工作室：整页重读
 watch(studioId, () => {

@@ -102,6 +102,15 @@ async def scope_clause(stash, settings, parent_id: Optional[str], *,
     return None, None
 
 
+async def tag_id(stash, name: str) -> Optional[str]:
+    """标签名 → Stash tag id（同名第一条；找不到 None）。"""
+    data = await stash.query(
+        "query($n: String!) { findTags(tag_filter: {name: {value: $n, modifier: EQUALS}}) "
+        "{ tags { id name } } }", {"n": name})
+    tags = (data.get("findTags") or {}).get("tags") or []
+    return tags[0]["id"] if tags else None
+
+
 def public_scene_limit(settings) -> int:
     """公共模式的场景数量上限（0 = 不限）。"""
     if not settings.get("PUBLIC_MODE"):
